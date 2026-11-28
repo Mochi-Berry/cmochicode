@@ -19,6 +19,7 @@ CSRC    = ccompiler/main.c ccompiler/lex.c ccompiler/parse.c ccompiler/ir.c \
 cmochi: $(CSRC) ccompiler/cmochi.h ccompiler/emit_internal.h \
         runtime/cmochicode_rt.h runtime/cmochi_ffi.h cmochicode.ico
 	@if command -v windres >/dev/null 2>&1; then \
+	  mkdir -p build && \
 	  echo "  windres: cmochicode.ico -> build/icon.o"; \
 	  windres -i cmochicode.rc -o build/icon.o && \
 	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC) build/icon.o; \
