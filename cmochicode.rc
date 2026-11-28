@@ -1,0 +1,4 @@
+/* cmochicode.rc — embed the C99 mascot as the exe icon (MinGW windres).
+ * The .ico is a multi-resolution PNG-compressed icon (16..256 px). */
+#include <winres.h>
+IDI_ICON1 ICON "cmochicode.ico"

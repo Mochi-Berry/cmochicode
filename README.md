@@ -6,6 +6,16 @@ no bytecode, no VM dispatch loop, no heavyweight JSValue objects (unlike
 QuickJS `qjsc`). Optionally, the generated C can borrow the MochiBerry
 GC/arena allocator when built with `-DCMC_WITH_MOCHIBERRY`.
 
+<div align="center">
+
+![cmochicode C99 mascot](docs/c99-mascot.png)
+
+*The C99 mascot — `cmochicode.ico` is embedded into `cmochi.exe` at build time
+(`make cmochi` → `windres -i cmochicode.rc`), so the compiler binary carries
+the mascot as its Windows icon.*
+
+</div>
+
 Built for **Mochi-Berry** (MochiBerry). MIT license. Node >= 18.
 
 ## Architecture: 4-stage pipeline
@@ -31,7 +41,7 @@ ECMA Lexer/Pratt Parser  ->  Typed Micro-IR  ->  Escape & Scope Analyzer  ->  Pu
 - **Escape analysis:** locals that do not escape (not returned, not stored to a
   global, not captured by a closure) are lowered to stack structs/arrays — zero
   allocation cycles, automatically freed.
-- **Micro-runtime `runtime/cmochicode_rt.h`** (125 lines, macro-based): the
+- **Micro-runtime `runtime/cmochicode_rt.h`** (~700 lines, macro-based): the
   allocator is pluggable — `CMC_ALLOC`/`CMC_FREE` map to `malloc`/`free` in
   standalone mode, or to the MochiBerry GC/arena (`mbjs_gc_alloc`) when
   `-DCMC_WITH_MOCHIBERRY` is defined. The runtime is only touched when the
@@ -43,13 +53,25 @@ ECMA Lexer/Pratt Parser  ->  Typed Micro-IR  ->  Escape & Scope Analyzer  ->  Pu
 ### Compiler (`cmochi.exe`)
 
 ```sh
-make                 # -> cmochi.exe (<200 KB)
+make                 # -> cmochi.exe (<400 KB, mascot icon embedded)
 ./cmochi.exe in.js -o out.c    # transpile
 gcc -std=c99 -O2 -s -I runtime out.c -o out -lm   # native binary
 ./out
 ```
 
 `make check` transpiles + compiles all `examples/*.js`.
+
+**The exe icon.** `cmochicode.ico` (multi-resolution, 16–256 px, from
+`docs/c99-mascot.png`) is compiled into a Windows resource and linked into
+`cmochi.exe`:
+
+```sh
+windres -i cmochicode.rc -o build/icon.o
+gcc -std=c99 -O2 -o cmochi.exe $(CSRC) build/icon.o -lm
+```
+
+`make cmochi` does exactly that when `windres` is on PATH, and falls back to a
+plain build (no icon) when it is not — so the build stays portable.
 
 ### MochiBerry native module (`mochi_modules`)
 
@@ -66,10 +88,15 @@ The DLL exports `mbjs_init_module` (the MochiBerry ABI) and binds
 
 ## Examples
 
-`examples/` contains 10 programs that are verified to produce **byte-for-byte
+`examples/` contains 32 programs that are verified to produce **byte-for-byte
 identical output to node** (`make check` + a diff against `node file.js`):
-`hello`, `math`, `strings`, `objects`, `arrays`, `control`, `fib` (the core 7)
-plus `ecma2020`, `ecma_arrays`, `forin` (ECMA-2020+ extension).
+`hello`, `math`, `strings`, `objects`, `arrays`, `control`, `fib` (the core 7),
+the ECMA-2020+ extensions (`ecma2020`, `ecma_arrays`, `forin`, `methods`,
+`spread`, `spread_runtime`, `restparams`, `dynamic_key`, `exception`), and the
+dynamic-typing family (`dynamic_typing`, `dynamic_map`, `dynamic_ops`,
+`object_api`, `nested_dynamic`, `enumeration`, `json_stringify`, `array_api`,
+`string_api`, `array_elems`, `firstclass_fn`, `closure`, `missing_args`,
+`equality`).
 
 ### ECMA-2020+ extension coverage
 

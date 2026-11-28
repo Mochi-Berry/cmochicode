@@ -17,8 +17,15 @@ CSRC    = ccompiler/main.c ccompiler/lex.c ccompiler/parse.c ccompiler/ir.c \
           ccompiler/emit_expr.c ccompiler/emit_stmt.c ccompiler/emit_class.c
 
 cmochi: $(CSRC) ccompiler/cmochi.h ccompiler/emit_internal.h \
-        runtime/cmochicode_rt.h runtime/cmochi_ffi.h
-	$(CC) $(CFLAGS) -o cmochi.exe $(CSRC)
+        runtime/cmochicode_rt.h runtime/cmochi_ffi.h cmochicode.ico
+	@if command -v windres >/dev/null 2>&1; then \
+	  echo "  windres: cmochicode.ico -> build/icon.o"; \
+	  windres -i cmochicode.rc -o build/icon.o && \
+	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC) build/icon.o; \
+	else \
+	  echo "  (no windres: building without the embedded icon)"; \
+	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC); \
+	fi
 
 # MochiBerry native module (TGPM layout):
 #   mochi_modules/src/cmochicode.c -> mochi_modules/lib/cmochicode_x86_64.dll
