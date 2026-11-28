@@ -2,6 +2,22 @@
  * Part of the stage-4 C99 emitter. */
 #include "emit_internal.h"
 
+/* Which JS *type* a static CmcType represents — equality must never coerce
+ * across two of these. `undefined` and `null` are separate kinds (JS: null ===
+ * undefined is false) even though both are falsy bottom values. */
+static int cmc_js_kind(CmcType t) {
+    switch (t) {
+    case CT_INT: case CT_INT64: case CT_DOUBLE: return 0;   /* number */
+    case CT_STR:  return 1;                                /* string */
+    case CT_BOOL: return 2;                                /* boolean */
+    case CT_NULL: return 3;                                /* null */
+    case CT_UNDEF: return 4;                               /* undefined */
+    case CT_OBJ: case CT_ARR:  return 5;                   /* object / array */
+    default:       return 6;   /* MOCHI_VAL / UNKNOWN / VOID: only tagged at runtime */
+    }
+}
+
+
 EStr emit_literal(Emit *em, CmcNode *n) {
     Buf b; b_init(&b);
     switch (n->kind) {
@@ -451,17 +467,52 @@ EStr emit_bin(Emit *em, CmcNode *n) {
             b_putf(&b, "pow(%s, %s)", l.code, r.code);
             return estr(b.s, CT_DOUBLE, 0, 0, NULL);
         }
-        case TK_EQEQ: case TK_EQEQEQ: case TK_NE: case TK_NEEQ:
+        case TK_EQEQ: case TK_EQEQEQ: case TK_NE: case TK_NEEQ: {
+            /* JS equality: === never coerces across types, == coerces but
+             * null/undefined are equal ONLY to each other. */
+            int strict = (n->op == TK_EQEQEQ || n->op == TK_NEEQ);
+            int neg    = (n->op == TK_NE || n->op == TK_NEEQ);
+            int lk = cmc_js_kind(l.type), rk = cmc_js_kind(r.type);
+            int lnullish = (lk == 3 || lk == 4), rnullish = (rk == 3 || rk == 4);
+            Buf eqb; b_init(&eqb);
+            if (lk == 6 || rk == 6) {
+                /* one side is only known at runtime: compare tagged values */
+                Buf lv, rv; b_init(&lv); b_init(&rv);
+                if (l.type == CT_MOCHI_VAL) b_put(&lv, l.code); else co_box(&lv, l);
+                if (r.type == CT_MOCHI_VAL) b_put(&rv, r.code); else co_box(&rv, r);
+                b_putf(&eqb, "mochi_val_%s_eq(%s, %s)", strict ? "strict" : "loose", lv.s, rv.s);
+                free(lv.s); free(rv.s);
+            } else if (lnullish && rnullish) {
+                /* null/undefined: loosely equal to each other, strictly only
+                 * when both are the same one */
+                b_putf(&eqb, "%d", strict ? (lk == rk) : 1);
+            } else if (lnullish || rnullish) {
+                b_put(&eqb, "0");               /* bottom value vs anything else */
+            } else if (strict && lk != rk) {
+                b_put(&eqb, "0");               /* === across two JS types is false */
+            } else if (lk == 5 && rk == 5) {
+                /* reference identity — cast to void* so two different struct
+                 * shapes compare cleanly instead of warning */
+                b_putf(&eqb, "((const void *)(%s) == (const void *)(%s))", l.code, r.code);
+            } else if (l.type == CT_STR && r.type == CT_STR) {
+                em->need_string = 1;
+                b_putf(&eqb, "(strcmp(%s, %s) == 0)", l.code, r.code);
+            } else {
+                Buf ln, rn; b_init(&ln); b_init(&rn);
+                co_num(em, &ln, l); co_num(em, &rn, r);
+                b_putf(&eqb, "(%s == %s)", ln.s, rn.s);
+                free(ln.s); free(rn.s);
+            }
+            if (neg) b_putf(&b, "(!(%s))", eqb.s); else b_putf(&b, "(%s)", eqb.s);
+            free(eqb.s);
+            return estr(b.s, CT_BOOL, 0, 0, NULL);
+        }
         case TK_LT: case TK_LE: case TK_GT: case TK_GE: {
-            const char *op = (n->op == TK_EQEQ || n->op == TK_EQEQEQ) ? "==" :
-                             (n->op == TK_NE || n->op == TK_NEEQ) ? "!=" :
-                             n->op == TK_LT ? "<" : n->op == TK_LE ? "<=" :
+            const char *op = n->op == TK_LT ? "<" : n->op == TK_LE ? "<=" :
                              n->op == TK_GT ? ">" : ">=";
             if (l.type == CT_STR && r.type == CT_STR) {
                 em->need_string = 1;
-                if (n->op == TK_EQEQ || n->op == TK_EQEQEQ) b_putf(&b, "(strcmp(%s, %s) == 0)", l.code, r.code);
-                else if (n->op == TK_NE || n->op == TK_NEEQ) b_putf(&b, "(strcmp(%s, %s) != 0)", l.code, r.code);
-                else b_putf(&b, "(strcmp(%s, %s) %s 0)", l.code, r.code, op);
+                b_putf(&b, "(strcmp(%s, %s) %s 0)", l.code, r.code, op);
             } else {
                 Buf ln, rn; b_init(&ln); b_init(&rn);
                 co_num(em, &ln, l); co_num(em, &rn, r);

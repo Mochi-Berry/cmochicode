@@ -222,6 +222,32 @@ static inline const char *mochi_val_str(mochi_val v){
     if (v.t==6) return "undefined";
     return "";
 }
+/* JS equality on tagged values.
+ * strict (===): same tag, then value — strings by content, numbers/bools by
+ *   value, arrays/objects/functions by IDENTITY (pointer). null !== undefined.
+ * loose (==): null/undefined are equal ONLY to each other; strings to
+ *   strings; objects by identity; everything else coerces via Number(). */
+static inline int mochi_val_strict_eq(mochi_val a, mochi_val b) {
+    if (a.t != b.t) return 0;
+    switch (a.t) {
+    case 0:  return a.n == b.n;
+    case 1:  return strcmp(a.s, b.s) == 0;
+    case 2:  return (a.n != 0) == (b.n != 0);
+    case 3: case 6: return 1;              /* null / undefined (same tag only) */
+    default: return a.p == b.p;            /* array / object / function identity */
+    }
+}
+static inline int mochi_val_loose_eq(mochi_val a, mochi_val b) {
+    int an = (a.t == 3 || a.t == 6), bn = (b.t == 3 || b.t == 6);
+    if (an || bn) return an && bn;                     /* null/undefined: each other only */
+    if (a.t == b.t) {
+        if (a.t == 1) return strcmp(a.s, b.s) == 0;
+        if (a.t == 0 || a.t == 2) return a.n == b.n;
+        return a.p == b.p;                             /* object identity */
+    }
+    if (a.t == 4 || a.t == 5 || b.t == 4 || b.t == 5) return 0;  /* object vs primitive */
+    return mochi_val_num(a) == mochi_val_num(b);       /* number/string/bool coerce */
+}
 static inline int mochi_val_bool(mochi_val v)    { return v.t==2 ? (int)v.n : (v.t==3 || v.t==6 ? 0 : (v.t==1 ? (v.s[0]!=0) : (v.n!=0))); }
 
 /* ---------- dynamic array ops ---------- */
