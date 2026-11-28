@@ -66,7 +66,47 @@ EStr emit_ident(Emit *em, CmcNode *n) {
         int ptr = s->heap || s->type == CT_STR || s->type == CT_OBJ || s->type == CT_ARR;
         return estr(s->cname, s->type, s->heap, ptr, s->struct_name);
     }
-    return estr(n->name, CT_UNKNOWN, 0, 0, NULL);
+    /* An identifier that resolves to nothing is not a zero. Emitting the bare
+     * name produced `require(atof("fs"))`-style garbage that only collapsed
+     * much later, as a confusing C error far from the JS cause — so fail here,
+     * naming the identifier and the usual reason. */
+    /* globals the emitter recognises by name (console.log, Math.max, ...): the
+     * type-inference pass walks through them, so a bare use must still pass. */
+    static const char *runtime_globals[] = {"console","Math","JSON","Object","Array",
+        "String","Number","Boolean","Date","RegExp","Symbol","Map","Set",
+        "NaN","Infinity","globalThis","Promise","Error","BigInt",
+        "parseInt","parseFloat","isNaN","isFinite","encodeURIComponent",
+        "decodeURIComponent","process",   /* only process.stdout.write() is lowered;
+                                            the receiver is emitted but the call
+                                            path special-cases it and never uses it */
+        NULL};
+    for (int i = 0; runtime_globals[i]; i++)
+        if (!strcmp(n->name, runtime_globals[i]))
+            return estr(n->name, CT_UNKNOWN, 0, 0, NULL);
+    /* node module system: a real, explainable capability gap */
+    /* NOTE: `process` is deliberately NOT here — emit_member special-cases
+     * process.stdout.write(...) (print without a newline), so a bare process
+     * is a legitimate receiver there and must not be rejected. */
+    static const char *nodeish[] = {"require","import","module","exports",
+        "Buffer","__dirname","__filename","global","fs","path","os","http","https",
+        "url","crypto","events","stream","util","zlib","child_process","net","tls",
+        "querystring","assert","buffer", NULL};
+    for (int i = 0; nodeish[i]; i++)
+        if (!strcmp(n->name, nodeish[i])) {
+            fprintf(stderr,
+                "cmochi: error: '%s' is a node module-system identifier — cmochicode "
+                "does not load node modules\n"
+                "           (no require()/import resolution: no CommonJS/ESM loader, "
+                "no fs/path/os, no npm packages)\n",
+                n->name);
+            exit(1);
+        }
+    fprintf(stderr,
+        "cmochi: error: '%s' is not defined in this program, so the C emitter "
+        "cannot know its type\n"
+        "           (a typo, a node built-in, or an import that did not resolve)\n",
+        n->name);
+    exit(1);
 }
 
 void ensure_dk_helpers(Emit *em, const char *sn);
@@ -1820,6 +1860,23 @@ EStr emit_call(Emit *em, CmcNode *n) {
     }
     if (callee->kind == N_IDENT) {
         const char *nm = callee->name;
+        /* `require(...)` / an built-in that needs a node module system: the
+         * callee is dispatched by name here, so emit_ident's guard never sees
+         * it — check before anything else, and say why. */
+        static const char *call_nodeish[] = {"require","import","module","exports",
+            "process","Buffer","__dirname","__filename","global","fs","path","os",
+            "http","https","url","crypto","events","stream","util","zlib",
+            "child_process","net","tls","querystring","assert","buffer", NULL};
+        for (int i = 0; call_nodeish[i]; i++)
+            if (!strcmp(nm, call_nodeish[i])) {
+                fprintf(stderr,
+                    "cmochi: error: '%s(...)' is a node module-system call — cmochicode "
+                    "does not load node modules\n"
+                    "           (no require()/import resolution: no CommonJS/ESM loader, "
+                    "no fs/path/os, no npm packages)\n",
+                    nm);
+                exit(1);
+            }
         if (strcmp(nm, "console") == 0) {
             emit_console(em, n->args, n->nargs, 1);
             return estr("0", CT_UNDEF, 0, 0, NULL);
