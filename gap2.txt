@@ -1,0 +1,32 @@
+array_find_last DIFF node='2' cmc='0'
+array_flat DIFF node='1,2,3' cmc='1,2,0'
+array_flatMap COMPILE-FAIL
+array_map_index COMPILE-FAIL
+array_reduce_right DIFF node='cba' cmc='0'
+array_sort_cmp DIFF node='10,3,2,1' cmc='1,2,3,10'
+array_toSorted COMPILE-FAIL
+array_with COMPILE-FAIL
+async_await TRANSPILE-FAIL
+async_await_chain TRANSPILE-FAIL
+async_basic TRANSPILE-FAIL
+class_getter TRANSPILE-FAIL
+class_inherit TRANSPILE-FAIL
+class_static TRANSPILE-FAIL
+comma_in_for TRANSPILE-FAIL
+destructure_obj_nested TRANSPILE-FAIL
+generator_basic TRANSPILE-FAIL
+generator_sum TRANSPILE-FAIL
+label_break TRANSPILE-FAIL
+label_continue TRANSPILE-FAIL
+multi_assign DIFF node='3 3' cmc=''
+nullish_assign DIFF node='5' cmc='0'
+number_fixed COMPILE-FAIL
+number_static COMPILE-FAIL
+obj_getter_literal TRANSPILE-FAIL
+obj_optional_member COMPILE-FAIL
+obj_reduce_destructure COMPILE-FAIL
+optional_chain_call COMPILE-FAIL
+str_match_all TRANSPILE-FAIL
+str_raw_tag TRANSPILE-FAIL
+str_replace_fn TRANSPILE-FAIL
+string_iteration COMPILE-FAIL

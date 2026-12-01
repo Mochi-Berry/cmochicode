@@ -1,0 +1,4 @@
+probeout/arrow_iife.c: In function 'main':
+probeout/arrow_iife.c:19:17: error: called object is not a function or function pointer
+   19 | double __arg0 = mochi_fn_box_n(__shim___cmc_fn_0, NULL, "__cmc_fn_0")(41);
+      |                 ^~~~~~~~~~~~~~

@@ -1,0 +1,5 @@
+probeout/obj_reduce_destructure.c: In function 'main':
+probeout/obj_reduce_destructure.c:67:17: error: 'Object' undeclared (first use in this function)
+   67 | double __arg1 = Object->keys(r)->join(atof(","));
+      |                 ^~~~~~
+probeout/obj_reduce_destructure.c:67:17: note: each undeclared identifier is reported only once for each function it appears in

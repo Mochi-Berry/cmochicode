@@ -1,0 +1,11 @@
+probeout/optional_chain_call.c: In function 'main':
+probeout/optional_chain_call.c:109:29: warning: dereferencing 'void *' pointer
+  109 | double __arg2 = __cmc_fn_0()->b();
+      |                             ^~
+probeout/optional_chain_call.c:109:29: error: request for member 'b' in something not a structure or union
+probeout/optional_chain_call.c:110:40: error: invalid type argument of '->' (have 'mochi_val')
+  110 | double __arg3 = CmcStruct_1_get(o, "z")->b->();
+      |                                        ^~
+probeout/optional_chain_call.c:110:45: error: expected identifier before '(' token
+  110 | double __arg3 = CmcStruct_1_get(o, "z")->b->();
+      |                                             ^

@@ -1,0 +1,30 @@
+array_find_last DIFF node='2' cmc='0'
+array_flat DIFF node='1,2,3' cmc='1,2,0'
+array_flatMap XFAIL
+array_map_index XFAIL
+array_reduce_right DIFF node='cba' cmc='0'
+array_toSorted XFAIL
+array_with XFAIL
+async_await XFAIL
+async_await_chain XFAIL
+async_basic XFAIL
+class_getter XFAIL
+class_inherit XFAIL
+class_static XFAIL
+comma_in_for XFAIL
+destructure_obj_nested XFAIL
+generator_basic XFAIL
+generator_sum XFAIL
+label_break XFAIL
+label_continue XFAIL
+multi_assign DIFF node='3 3' cmc=''
+number_fixed XFAIL
+number_static XFAIL
+obj_getter_literal XFAIL
+obj_optional_member XFAIL
+obj_reduce_destructure XFAIL
+optional_chain_call XFAIL
+str_match_all XFAIL
+str_raw_tag XFAIL
+str_replace_fn XFAIL
+string_iteration XFAIL

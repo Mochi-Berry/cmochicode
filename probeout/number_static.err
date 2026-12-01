@@ -1,0 +1,5 @@
+probeout/number_static.c: In function 'main':
+probeout/number_static.c:8:17: error: 'Number' undeclared (first use in this function)
+    8 | double __arg0 = Number->parseInt(atof("42px"));
+      |                 ^~~~~~
+probeout/number_static.c:8:17: note: each undeclared identifier is reported only once for each function it appears in

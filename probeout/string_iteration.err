@@ -1,0 +1,7 @@
+probeout/string_iteration.c: In function 'main':
+probeout/string_iteration.c:9:43: error: request for member 'len' in something not a structure or union
+    9 |     for (size_t __i_0 = 0; __i_0 < ("abc")->len; __i_0++) {
+      |                                           ^~
+probeout/string_iteration.c:10:30: error: request for member 'items' in something not a structure or union
+   10 |         mochi_val c = ("abc")->items[__i_0];
+      |                              ^~

@@ -1,0 +1,5 @@
+probeout/array_map_index.c: In function 'main':
+probeout/array_map_index.c:15:55: error: 'i' undeclared (first use in this function)
+   15 |      mochi_array_push(__out2, mochi_num((double)((v + i))));
+      |                                                       ^
+probeout/array_map_index.c:15:55: note: each undeclared identifier is reported only once for each function it appears in

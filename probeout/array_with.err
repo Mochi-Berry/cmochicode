@@ -1,0 +1,4 @@
+probeout/array_with.c: In function 'main':
+probeout/array_with.c:13:18: error: invalid type argument of '->' (have 'int')
+   13 | double __arg1 = 0->join(atof(","));
+      |                  ^~

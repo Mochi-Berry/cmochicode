@@ -1,0 +1,4 @@
+probeout/array_toSorted.c: In function 'main':
+probeout/array_toSorted.c:12:18: error: invalid type argument of '->' (have 'int')
+   12 | double __arg1 = 0->join(atof(","));
+      |                  ^~

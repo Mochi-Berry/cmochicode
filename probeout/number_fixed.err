@@ -1,0 +1,10 @@
+probeout/number_fixed.c: In function 'main':
+probeout/number_fixed.c:8:35: error: invalid type argument of '->' (have 'double')
+    8 | double __arg0 = 3.1415899999999999->toFixed(2);
+      |                                   ^~
+probeout/number_fixed.c:9:20: error: invalid type argument of '->' (have 'int')
+    9 | double __arg1 = 255->toString(16);
+      |                    ^~
+probeout/number_fixed.c:10:20: error: invalid type argument of '->' (have 'double')
+   10 | double __arg2 = 0.5->toExponential(1);
+      |                    ^~

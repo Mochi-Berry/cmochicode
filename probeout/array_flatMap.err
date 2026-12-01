@@ -1,0 +1,12 @@
+probeout/array_flatMap.c: In function '__cmc_fn_0':
+probeout/array_flatMap.c:8:16: error: '__arr_1' undeclared (first use in this function)
+    8 |         return __arr_1;
+      |                ^~~~~~~
+probeout/array_flatMap.c:8:16: note: each undeclared identifier is reported only once for each function it appears in
+probeout/array_flatMap.c: In function 'main':
+probeout/array_flatMap.c:23:46: error: 'x' undeclared (first use in this function)
+   23 | mochi_array_push(__arr_1, mochi_num((double)(x)));
+      |                                              ^
+probeout/array_flatMap.c:25:18: error: invalid type argument of '->' (have 'int')
+   25 | double __arg2 = 0->join(atof(","));
+      |                  ^~

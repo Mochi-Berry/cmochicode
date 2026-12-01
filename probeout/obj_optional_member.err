@@ -1,0 +1,9 @@
+probeout/obj_optional_member.c: In function 'main':
+probeout/obj_optional_member.c:9:34: warning: dereferencing 'void *' pointer
+    9 |     (fprintf(stdout, "%s %s\n", o->a, o->a->b));
+      |                                  ^~
+probeout/obj_optional_member.c:9:34: error: request for member 'a' in something not a structure or union
+probeout/obj_optional_member.c:9:40: warning: dereferencing 'void *' pointer
+    9 |     (fprintf(stdout, "%s %s\n", o->a, o->a->b));
+      |                                        ^~
+probeout/obj_optional_member.c:9:40: error: request for member 'a' in something not a structure or union

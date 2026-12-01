@@ -1,0 +1,52 @@
+########## spread_arr_literal
+--- src: let a=[1,2]; let b=[...a,3]; console.log(b.join(","));
+--- node: 1,2,3|
+--- cmc : 0,3|
+########## multi_assign
+--- src: let a,b; a=b=3; console.log(a,b);
+--- node: 3 3|
+--- cmc : 
+########## destructure_swap
+--- src: let a=1,b=2; [a,b]=[b,a]; console.log(a,b);
+--- node: 2 1|
+--- cmc : 1 2|
+########## destructure_rest
+--- src: let [a,...r]=[1,2,3]; console.log(a,r.join(","));
+--- node: 1 2,3|
+--- cmc : 1 |
+########## destructure_hole
+--- src: let [a,,b]=[1,2,3]; console.log(a,b);
+--- node: 1 3|
+--- cmc : 1 2|
+########## destructure_obj_missing
+--- src: let {a,b}={a:1}; console.log(a,b);
+--- node: 1 undefined|
+--- cmc : 1 0|
+########## nullish_assign
+--- src: let a=null; a ??= 5; console.log(a);
+--- node: 5|
+--- cmc : 0|
+########## array_sort_cmp
+--- src: console.log([3,1,2,10].sort((a,b)=>b-a).join(","));
+--- node: 10,3,2,1|
+--- cmc : 1,2,3,10|
+########## array_reduce_right
+--- src: console.log(["a","b","c"].reduceRight((a,b)=>a+b));
+--- node: cba|
+--- cmc : 0|
+########## array_find_last
+--- src: console.log([1,2,3,4].findLast(x=>x<3));
+--- node: 2|
+--- cmc : 0|
+########## array_flat
+--- src: console.log([[1],[2,[3]]].flat().join(","));
+--- node: 1,2,3|
+--- cmc : 1,2,0|
+########## try_finally
+--- src: let r=0; try{ throw new Error("x"); } catch(e){ r=1; } finally { r=r+10; } console.log(r);
+--- node: 11|
+--- cmc : 1|
+########## try_finally_only
+--- src: function f(){ let r=0; try { r=1; } finally { r+=10; } return r; } console.log(f());
+--- node: 11|
+--- cmc : 1|
