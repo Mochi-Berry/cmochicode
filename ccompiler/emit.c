@@ -56,6 +56,10 @@ static void emit_pass(Emit *em, CmcCtx *ctx, CmcNode *program) {
     }
     e_line(em, "int main(void) {");
     em->indent++;
+    if (em->ctx->enable_turboj) {
+        e_line(em, "mochi_tj_init();");
+        e_line(em, "mochi_tj_call_enter(\"main\");");
+    }
     if (nmain == 0) e_line(em, "(void)0;");
     for (int i = 0; i < nmain; i++) emit_stmt(em, main_body[i]);
     em->indent--;
@@ -118,6 +122,7 @@ char *cmc_emit(CmcCtx *ctx, CmcNode *program) {
     if (em.need_math) b_put(&out, "#include <math.h>\n");
     b_put(&out, "#include \"cmochicode_rt.h\"\n");
     if (em.need_ffi) b_put(&out, "#include \"cmochi_ffi.h\"\n");
+    if (ctx->enable_turboj) b_put(&out, "#include \"mochitj.h\"\n");
     b_put(&out, "\n");
     /* emit concrete struct definitions for every registered object shape */
     for (int si = 0; si < cmc_shape_count(); si++) {

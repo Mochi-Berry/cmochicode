@@ -240,6 +240,8 @@ typedef struct {
     int       opt_o2;
     int       err_count;
     char      errbuf[512];
+    int       enable_turboj;      /* --turboj: emit MochiTurboJ tier hooks */
+    const char *target_arch;    /* --target: x86_64 | aarch64 */
 } CmcCtx;
 
 /* ------------------- IR: symbol table + analysis ------------------- */

@@ -16,11 +16,18 @@ void b_put(Buf *b, const char *s) { size_t n = strlen(s); b_ensure(b, n); memcpy
 void b_putn(Buf *b, const char *s, size_t n) { b_ensure(b, n); memcpy(b->s + b->len, s, n); b->s[b->len + n] = 0; b->len += n; }
 
 void b_putf(Buf *b, const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    char tmp[1024];
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
+    if (need < 0) { va_end(ap2); return; }
+    char *tmp = (char *)malloc((size_t)need + 1);
+    if (!tmp) { va_end(ap2); return; }
+    vsnprintf(tmp, (size_t)need + 1, fmt, ap2);
+    va_end(ap2);
     b_put(b, tmp);
+    free(tmp);
 }
 
 
@@ -35,11 +42,18 @@ void e_line(Emit *em, const char *s) {
 }
 
 void e_linef(Emit *em, const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    char tmp[1024];
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
+    if (need < 0) { va_end(ap2); return; }
+    char *tmp = (char *)malloc((size_t)need + 1);
+    if (!tmp) { va_end(ap2); return; }
+    vsnprintf(tmp, (size_t)need + 1, fmt, ap2);
+    va_end(ap2);
     e_line(em, tmp);
+    free(tmp);
 }
 
 void e_preline(Emit *em, const char *s) { if (s) { b_put(&em->pre, s); b_put(&em->pre, "\n"); } }
@@ -179,6 +193,24 @@ void farg_push(Buf *fargs, const char *code) {
     b_put(fargs, code);
 }
 
+/* Like farg_push but formats dynamically (no fixed-size truncation).
+ * Long expression codes (nested ternaries, chains) must never be cut. */
+void farg_pushf(Buf *fargs, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) { va_end(ap2); return; }
+    char *tmp = (char *)malloc((size_t)need + 1);
+    if (!tmp) { va_end(ap2); return; }
+    vsnprintf(tmp, (size_t)need + 1, fmt, ap2);
+    va_end(ap2);
+    if (fargs->len) b_put(fargs, ", ");
+    b_put(fargs, tmp);
+    free(tmp);
+}
+
 void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
     if (node && node->kind == N_STR) {
         for (const char *p = node->str; *p; p++) {
@@ -201,10 +233,10 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
                 EStr ev = emit_expr(em, node->exprs[i]);
                 if (ev.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, ev.code); }
                 else if (ev.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, ev.code); }
-                else if (ev.type == CT_DOUBLE) { b_put(fmt, "%s"); char t[160]; snprintf(t, sizeof t, "mochi_fmt_num_js(%s)", ev.code); farg_push(fargs, t); }
-                else if (ev.type == CT_STR) { b_put(fmt, "%s"); char t[192]; snprintf(t, sizeof t, "(%s ? %s : \"undefined\")", ev.code, ev.code); farg_push(fargs, t); }
-                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "mochi_val_str(%s)", ev.code); farg_push(fargs, t); }
-                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "(%s ? \"true\" : \"false\")", ev.code); farg_push(fargs, t); }
+                else if (ev.type == CT_DOUBLE) { b_put(fmt, "%s"); farg_pushf(fargs, "mochi_fmt_num_js(%s)", ev.code); }
+                else if (ev.type == CT_STR) { b_put(fmt, "%s"); farg_pushf(fargs, "(%s ? %s : \"undefined\")", ev.code, ev.code); }
+                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); farg_pushf(fargs, "mochi_val_str(%s)", ev.code); }
+                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); farg_pushf(fargs, "(%s ? \"true\" : \"false\")", ev.code); }
                 else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, ev); farg_push(fargs, s.s); free(s.s); }
             }
         }
@@ -212,10 +244,10 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
     }
     if (e.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, e.code); }
     else if (e.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, e.code); }
-    else if (e.type == CT_DOUBLE) { b_put(fmt, "%s"); char t[160]; snprintf(t, sizeof t, "mochi_fmt_num_js(%s)", e.code); farg_push(fargs, t); }
-    else if (e.type == CT_STR) { b_put(fmt, "%s"); char t[192]; snprintf(t, sizeof t, "(%s ? %s : \"undefined\")", e.code, e.code); farg_push(fargs, t); }
-    else if (e.type == CT_BOOL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "(%s ? \"true\" : \"false\")", e.code); farg_push(fargs, t); }
-    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "mochi_val_str(%s)", e.code); farg_push(fargs, t); }
+    else if (e.type == CT_DOUBLE) { b_put(fmt, "%s"); farg_pushf(fargs, "mochi_fmt_num_js(%s)", e.code); }
+    else if (e.type == CT_STR) { b_put(fmt, "%s"); farg_pushf(fargs, "(%s ? %s : \"undefined\")", e.code, e.code); }
+    else if (e.type == CT_BOOL) { b_put(fmt, "%s"); farg_pushf(fargs, "(%s ? \"true\" : \"false\")", e.code); }
+    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); farg_pushf(fargs, "mochi_val_str(%s)", e.code); }
     else if (e.type == CT_NULL) { b_put(fmt, "null"); }
     else if (e.type == CT_UNDEF) { b_put(fmt, "undefined"); }
     else if (e.type == CT_ARR) {
@@ -230,8 +262,7 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
          * the overflow map for dk shapes; nested objects/arrays recurse), so
          * console.log(o) matches node including dynamic keys */
         b_put(fmt, "%s");
-        char t[160]; snprintf(t, sizeof t, "%s_str(%s)", e.struct_name, e.code);
-        farg_push(fargs, t);
+        farg_pushf(fargs, "%s_str(%s)", e.struct_name, e.code);
     }
     else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, e); farg_push(fargs, s.s); free(s.s); }
 }
