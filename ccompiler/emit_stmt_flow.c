@@ -41,8 +41,49 @@ void emit_while(Emit *em, CmcNode *n) {
     e_line(em, "}");
 }
 
+/* How many times a loop runs, when the AOT can know that at compile time:
+ * `for (var i = a; i < b; i++)` with a and b numeric constants and a unit
+ * step. Anything more exotic returns -1 and is left uninstrumented. */
+static long long tj_loop_trip(CmcNode *n) {
+    if (!n->init || !n->test || !n->update) return -1;
+    if (n->init->kind != N_VAR || n->init->nstmts != 1) return -1;
+    CmcNode *d = n->init->stmts[0];
+    if (!d->lhs || d->lhs->kind != N_IDENT || !d->rhs || d->rhs->kind != N_NUM) return -1;
+    double start = d->rhs->num;
+    if (n->update->kind != N_UPDATE || n->update->op != 1) return -1;  /* i++, not i-- */
+    if (!n->update->lhs || n->update->lhs->kind != N_IDENT) return -1;
+    if (strcmp(n->update->lhs->name, d->lhs->name) != 0) return -1;
+    if (n->test->kind != N_BIN || !n->test->lhs || !n->test->rhs) return -1;
+    double bound = 0; int side = 0;
+    if (n->test->rhs->kind == N_NUM && n->test->lhs->kind == N_IDENT) {
+        bound = n->test->rhs->num; side = 1;
+    } else if (n->test->lhs->kind == N_NUM && n->test->rhs->kind == N_IDENT) {
+        bound = n->test->lhs->num; side = 2;
+    } else return -1;
+    CmcNode *id = side == 1 ? n->test->lhs : n->test->rhs;
+    if (!id || !id->name || strcmp(id->name, d->lhs->name) != 0) return -1;
+    long long trip;
+    switch (n->test->op) {
+        case TK_LT: case TK_LE: trip = (long long)(bound - start); break;
+        case TK_GT: case TK_GE: trip = (long long)(start - bound); break;
+        default: return -1;
+    }
+    return trip < 0 ? 0 : trip;
+}
+
 void emit_for(Emit *em, CmcNode *n) {
     Buf head; b_init(&head);
+    /* MochiJIT / TurboJet tiering (only with --jit). A loop must never be
+     * instrumented inside its own body: any per-iteration work there keeps
+     * the C compiler from vectorising the hot accumulation. Instead the tier
+     * notice is reported once, after the loop closes, and it carries the trip
+     * count the AOT already knew statically. */
+    const char *tjfn = NULL;
+    long long tj_trip = -1;
+    if (em->ctx->enable_turboj) {
+        tjfn = (em->cur_fn && em->cur_fn->fname) ? em->cur_fn->fname : "main";
+        tj_trip = tj_loop_trip(n);
+    }
     /* @mochi.hint: hot_loop — marks a loop the JIT may tier up; the .mbcc/.c
      * output carries this comment so MochiTurboJ can find hot paths without
      * re-parsing the source. */
@@ -155,6 +196,10 @@ void emit_for(Emit *em, CmcNode *n) {
     em->indent--;
     e_line(em, "}");
     if (cellvar) em->ref_n--;
+    /* the tier notice goes here: after the loop, once per entry, with the
+     * statically known trip count. Cost on the hot path: nothing. */
+    if (tjfn && tj_trip >= 0)
+        e_linef(em, "mochi_tj_hot_loop_n(\"%s\", %lld);", tjfn, tj_trip);
 }
 
 void emit_forof(Emit *em, CmcNode *n) {

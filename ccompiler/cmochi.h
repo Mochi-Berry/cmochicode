@@ -240,7 +240,9 @@ typedef struct {
     int       opt_o2;
     int       err_count;
     char      errbuf[512];
-    int       enable_turboj;      /* --turboj: emit MochiTurboJ tier hooks */
+    int       enable_turboj;      /* --turboj/--jit: emit MochiJIT (TurboJet) hooks */
+    int       turboj_stats;       /* --jit-stats: print the tier report on exit  */
+    const char *turboj_cache;    /* --trace-cache: .mbc trace cache file to use */
     const char *target_arch;    /* --target: x86_64 | aarch64 */
 } CmcCtx;
 

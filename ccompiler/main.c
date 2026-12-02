@@ -1,5 +1,9 @@
 /*
- * mbjsc — MochiAOT CLI compiler (the "tukang" front of the MochiTurboJ chain).
+ * mbjsc — MochiAOT CLI compiler, the front of the MochiJIT chain.
+ *
+ *   MochiAOT      the AOT compiler itself (this binary, JS -> C99)
+ *   MochiJIT      the runtime JIT side (mochijsnative.jit)
+ *   MochiTurboJ   the tiered / TurboJet part of MochiJIT (Tier 0/1/2)
  *
  *   mbjsc [options] <input.js> [ -o out.c | out.mbcc | out.mbc | out.exe ]
  *
@@ -47,7 +51,9 @@ typedef struct {
     int  optimize_level;      /* 0..3 -> -O0..-O3 */
     int  enable_mailard;      /* annotate the MLIR hints in .mbcc */
     int  enable_llvm;        /* reserved: LLVM bridge is an external plugin */
-    int  enable_turboj;      /* let the product link the MochiTurboJ hooks */
+    int  enable_turboj;      /* --jit/--turboj: link the MochiJIT (TurboJet) hooks */
+    int  jit_stats;          /* --jit-stats: print the tier report at exit    */
+    const char *trace_cache;/* --trace-cache <file.mbc>: .mbc trace cache     */
     const char *target_arch;  /* "x86_64" | "aarch64" */
 } CompileOptions;
 
@@ -65,7 +71,10 @@ static void print_usage(void) {
     printf("  --optimize <n>   Optimization level 0-3 (default 2, when building)\n");
     printf("  --mailard        Enable Mailard MLIR annotation in the .mbcc output\n");
     printf("  --llvm           Enable LLVM backend (plugin bridge)\n");
-    printf("  --turboj         Enable MochiTurboJ tiering hooks in the product\n");
+    printf("  --jit            Enable MochiJIT (MochiTurboJ) tiering hooks in the product\n");
+    printf("  --turboj         Alias of --jit (TurboJet tiering hooks)\n");
+    printf("  --jit-stats      Print the tier report to stderr before exit\n");
+    printf("  --trace-cache <f>.mbc  Persist the .mbc trace cache (Tier 1 stencils)\n");
     printf("  --target <arch>  Target architecture (x86_64, aarch64)\n");
     printf("  --version        Print version and exit\n");
     printf("  -h, --help       Print this help and exit\n");
@@ -195,6 +204,9 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--mailard") == 0)       { o.enable_mailard = 1; continue; }
         if (strcmp(a, "--llvm") == 0)          { o.enable_llvm = 1; continue; }
         if (strcmp(a, "--turboj") == 0)        { o.enable_turboj = 1; continue; }
+        if (strcmp(a, "--jit") == 0)           { o.enable_turboj = 1; continue; }
+        if (strcmp(a, "--jit-stats") == 0)     { o.jit_stats = 1; continue; }
+        if (strcmp(a, "--trace-cache") == 0 && i + 1 < argc) { o.trace_cache = argv[++i]; continue; }
         if (strcmp(a, "--target") == 0 && i + 1 < argc) {
             const char *t = argv[++i];
             if (strcmp(t, "aarch64") != 0 && strcmp(t, "x86_64") != 0) {
@@ -262,6 +274,8 @@ int main(int argc, char **argv) {
     memset(&ctx, 0, sizeof ctx);
     ctx.arena = &arena;
     ctx.enable_turboj = o.enable_turboj;
+    ctx.turboj_stats  = o.jit_stats;
+    ctx.turboj_cache  = o.trace_cache;
     ctx.target_arch = o.target_arch;
 
     CmcNode *prog = cmc_parse(&ctx, src, len);
@@ -334,6 +348,28 @@ int main(int argc, char **argv) {
 #else
             "cc";
 #endif
+        /* when --jit is on the generated program needs the MochiJIT runtime:
+         * the TurboJet engine plus the Tier-1 trace engine. Both are
+         * resolved relative to the mbjsc executable, like the runtime header. */
+        char tjrt[2][2600];
+        int  tjrt_n = 0;
+        if (o.enable_turboj) {
+            char txdir[2048];
+            const char *tsp = strrchr(argv[0], '/');
+            const char *tsp2 = strrchr(argv[0], '\\');
+            const char *tsep = tsp > tsp2 ? tsp : tsp2;
+            if (tsep && tsep != argv[0]) {
+                size_t td = (size_t)(tsep - argv[0]);
+                if (td >= sizeof txdir) td = sizeof txdir - 1;
+                memcpy(txdir, argv[0], td); txdir[td] = 0;
+                snprintf(tjrt[0], sizeof tjrt[0], "%s/../runtime/mochitj.c", txdir);
+                snprintf(tjrt[1], sizeof tjrt[1], "%s/../runtime/mochitj_trace.c", txdir);
+            } else {
+                snprintf(tjrt[0], sizeof tjrt[0], "runtime/mochitj.c");
+                snprintf(tjrt[1], sizeof tjrt[1], "runtime/mochitj_trace.c");
+            }
+            tjrt_n = 2;
+        }
         /* runtime include dir, resolved relative to the mbjsc executable */
         char rtflag[2200];
         {
@@ -350,7 +386,12 @@ int main(int argc, char **argv) {
                 snprintf(rtflag, sizeof rtflag, "-Iruntime");
             }
         }
-        const char *cmd[] = { cc, opt, "-s", "-std=c99", rtflag, tmpc, "-o", nout, "-lm", NULL };
+        const char *cmd[16];
+        int cn = 0;
+        cmd[cn++] = cc; cmd[cn++] = opt; cmd[cn++] = "-s"; cmd[cn++] = "-std=c99";
+        cmd[cn++] = rtflag; cmd[cn++] = tmpc;
+        for (int t = 0; t < tjrt_n; t++) cmd[cn++] = tjrt[t];
+        cmd[cn++] = "-o"; cmd[cn++] = nout; cmd[cn++] = "-lm"; cmd[cn] = NULL;
         int rc = run_cc(cmd);
         remove(tmpc);
         if (rc != 0) { fprintf(stderr, "mbjsc: C compiler failed (%d)\n", rc); return 1; }

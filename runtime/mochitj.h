@@ -17,6 +17,7 @@
 #define MOCHITJ_H
 
 #include <stddef.h>
+#include "mochitj_trace.h"
 
 typedef enum {
     TJ_TIER0_INTERP = 0,   /* cold: interpreted / direct call          */
@@ -29,6 +30,9 @@ typedef struct {
     long long hot_functions;  /* escalated to tier >= 1                */
     long long tier0, tier1, tier2;
     long long flushed;        /* times the trace cache was cleared     */
+    long long trace_hits;     /* Tier 1: stencil guards matched        */
+    long long trace_misses;   /* Tier 1: guards mismatched -> Tier 0   */
+    int       cache_traces;   /* traces in the .mbc trace cache        */
 } MochiTjStats;
 
 /* ---- steering API (mochijsnative.jit.*) ---- */
@@ -45,8 +49,20 @@ MochiTjTier mochi_tj_tier_of(const char *fn);
 /* ---- hooks emitted into AOT-generated code ---- */
 /* Hot loop entered (mbjsc --turboj drops this in every `for`). */
 void mochi_tj_hot_loop(const char *fn);
+/* Same, but the AOT tells us the loop's trip count (see .c). */
+void mochi_tj_hot_loop_n(const char *fn, long long count);
 /* Function entry / exit (call counter + tier dispatch). */
 void mochi_tj_call_enter(const char *fn);
+/* Shape-aware entry: records the call arity as a Tier 1 guard. */
+void mochi_tj_call_enter_n(const char *fn, int argc);
 void mochi_tj_call_exit(void);
+
+/* ---- .mbc trace cache (Tier 1 persistence) ---- */
+/* Attach a cache file; loads it (Tier 1 traces prime the hot functions)
+ * and remembers the path so mochi_tj_cache_flush() can write it back. */
+void mochi_tj_cache_attach(const char *path);
+int  mochi_tj_cache_flush(void);
+/* Print a one-line jit report to stderr. */
+void mochi_tj_stats_print(void);
 
 #endif /* MOCHITJ_H */

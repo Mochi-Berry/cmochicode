@@ -58,10 +58,16 @@ static void emit_pass(Emit *em, CmcCtx *ctx, CmcNode *program) {
     em->indent++;
     if (em->ctx->enable_turboj) {
         e_line(em, "mochi_tj_init();");
-        e_line(em, "mochi_tj_call_enter(\"main\");");
+        if (em->ctx->turboj_cache)
+            e_linef(em, "mochi_tj_cache_attach(\"%s\");", em->ctx->turboj_cache);
+        e_line(em, "mochi_tj_call_enter_n(\"main\", -1);");
     }
     if (nmain == 0) e_line(em, "(void)0;");
     for (int i = 0; i < nmain; i++) emit_stmt(em, main_body[i]);
+    if (em->ctx->enable_turboj) {
+        if (em->ctx->turboj_stats) e_line(em, "mochi_tj_stats_print();");
+        if (em->ctx->turboj_cache) e_line(em, "mochi_tj_cache_flush();");
+    }
     em->indent--;
     e_line(em, "return 0;");
     e_line(em, "}");

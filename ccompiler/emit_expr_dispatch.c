@@ -230,6 +230,8 @@ void emit_function(Emit *em, CmcNode *fn) {
     }
     b_put(&sig, ") {");
     e_line(em, sig.s);
+    if (em->ctx->enable_turboj)
+        e_linef(em, "mochi_tj_call_enter_n(\"%s\", %d);", fn->fname, fn->nparams);
     free(sig.s);
     em->indent++;
     emit_block(em, fn->body);
