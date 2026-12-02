@@ -16,11 +16,17 @@ void b_put(Buf *b, const char *s) { size_t n = strlen(s); b_ensure(b, n); memcpy
 void b_putn(Buf *b, const char *s, size_t n) { b_ensure(b, n); memcpy(b->s + b->len, s, n); b->s[b->len + n] = 0; b->len += n; }
 
 void b_putf(Buf *b, const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    char tmp[1024];
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_list ap, cp;
+    va_start(ap, fmt);
+    va_copy(cp, ap);
+    int n = vsnprintf(NULL, 0, fmt, cp);
+    va_end(cp);
+    if (n < 0) { va_end(ap); return; }
+    char *tmp = (char *)malloc((size_t)n + 1);
+    vsnprintf(tmp, (size_t)n + 1, fmt, ap);
     va_end(ap);
     b_put(b, tmp);
+    free(tmp);
 }
 
 
@@ -35,11 +41,17 @@ void e_line(Emit *em, const char *s) {
 }
 
 void e_linef(Emit *em, const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    char tmp[1024];
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_list ap, cp;
+    va_start(ap, fmt);
+    va_copy(cp, ap);
+    int n = vsnprintf(NULL, 0, fmt, cp);
+    va_end(cp);
+    if (n < 0) { va_end(ap); return; }
+    char *tmp = (char *)malloc((size_t)n + 1);
+    vsnprintf(tmp, (size_t)n + 1, fmt, ap);
     va_end(ap);
     e_line(em, tmp);
+    free(tmp);
 }
 
 void e_preline(Emit *em, const char *s) { if (s) { b_put(&em->pre, s); b_put(&em->pre, "\n"); } }
@@ -54,26 +66,46 @@ const char *tmp_name(Emit *em, const char *base) {
     return cmc_arena_strndup(em->ctx->arena, buf, strlen(buf));
 }
 
-void c_lit(Buf *b, const char *s) {
+void c_lit_n(Buf *b, const char *s, size_t n) {
     b_put(b, "\"");
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '"') b_put(b, "\\\"");
-        else if (*p == '\\') b_put(b, "\\\\");
-        else if (*p == '\n') b_put(b, "\\n");
-        else if (*p == '\r') b_put(b, "\\r");
-        else if (*p == '\t') b_put(b, "\\t");
-        else if (*p < 32 || *p > 126) b_putf(b, "\\x%02x", *p);
-        else if (*p == '?') b_put(b, "\\x3f"); /* avoid C99 trigraphs (??= etc) */
-        else b_putn(b, (const char *)p, 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') b_put(b, "\\\"");
+        else if (c == '\\') b_put(b, "\\\\");
+        else if (c == '\n') b_put(b, "\\n");
+        else if (c == '\r') b_put(b, "\\r");
+        else if (c == '\t') b_put(b, "\\t");
+        else if (c < 32 || c > 126) b_putf(b, "\\x%02x", c);
+        else if (c == '?') b_put(b, "\\x3f"); /* avoid C99 trigraphs (??= etc) */
+        else b_putn(b, (const char *)&c, 1);
     }
     b_put(b, "\"");
 }
 
+void c_lit(Buf *b, const char *s) {
+    c_lit_n(b, s, strlen(s));
+}
+
 /* ---------------------- coercion ---------------------- */
 
+int cmc_is_val_code(const char *s) {
+    if (!s) return 0;
+    return !strncmp(s, "mochi_val_call_method(", 22) ||
+           !strncmp(s, "mochi_call(", 11) ||
+           !strncmp(s, "mochi_val_get(", 14) ||
+           !strncmp(s, "cmochi_undefined(", 17) ||
+           !strncmp(s, "mochi_arr_box(", 14);
+}
+
+int cmc_is_str_code(const char *s) {
+    if (!s) return 0;
+    return !strncmp(s, "mochi_val_str(", 14) ||
+           !strncmp(s, "mochi_map_strdup(", 17) ||
+           !strncmp(s, "mochi_num_to_str(", 17);
+}
 void co_num(Emit *em, Buf *b, EStr e) {
-    if (e.type == CT_MOCHI_VAL) b_putf(b, "mochi_val_num(%s)", e.code);
-    else if (e.type == CT_STR) b_putf(b, "atof(%s)", e.code);
+    if (e.type == CT_MOCHI_VAL || cmc_is_val_code(e.code)) b_putf(b, "mochi_val_num(%s)", e.code);
+    else if (e.type == CT_STR || cmc_is_str_code(e.code)) b_putf(b, "atof(%s)", e.code);
     else if (cmc_is_numeric(e.type)) b_put(b, e.code);
     else if (e.type == CT_UNDEF) b_put(b, "NAN");   /* Number(undefined) = NaN */
     else if (e.type == CT_NULL) b_put(b, "0");      /* Number(null) = 0 */
@@ -87,8 +119,8 @@ void co_int(Buf *b, EStr e) {
 }
 
 void co_str(Emit *em, Buf *b, EStr e) {
-    if (e.type == CT_STR) b_put(b, e.code);
-    else if (e.type == CT_MOCHI_VAL) b_putf(b, "mochi_val_str(%s)", e.code);
+    if (e.type == CT_STR && !cmc_is_val_code(e.code)) b_put(b, e.code);
+    else if (e.type == CT_MOCHI_VAL || cmc_is_val_code(e.code)) b_putf(b, "mochi_val_str(%s)", e.code);
     else if (cmc_is_numeric(e.type)) b_putf(b, "mochi_num_to_str(%s)", e.code);
     else if (e.type == CT_BOOL) b_putf(b, "(%s ? \"true\" : \"false\")", e.code);
     else if (e.type == CT_UNDEF) b_put(b, "\"undefined\"");   /* String(undefined) */
@@ -97,16 +129,16 @@ void co_str(Emit *em, Buf *b, EStr e) {
 }
 
 void co_bool(Emit *em, Buf *b, EStr e) {
-    if (e.type == CT_STR) b_putf(b, "(%s[0] != 0)", e.code);
-    else if (e.type == CT_MOCHI_VAL) b_putf(b, "mochi_val_bool(%s)", e.code);
+    if (e.type == CT_MOCHI_VAL || cmc_is_val_code(e.code)) b_putf(b, "mochi_val_bool(%s)", e.code);
+    else if (e.type == CT_STR) b_putf(b, "(%s[0] != 0)", e.code);
     else if (e.type == CT_ARR) b_putf(b, "((%s)->len > 0)", e.code);
     else if (e.type == CT_OBJ) b_putf(b, "(%s != NULL)", e.code);
     else b_putf(b, "(%s != 0)", e.code);
 }
 
 void co_box(Buf *b, EStr e) {
-    if (e.type == CT_MOCHI_VAL) b_put(b, e.code);
-    else if (e.type == CT_STR) b_putf(b, "mochi_str(%s)", e.code);
+    if (e.type == CT_MOCHI_VAL || cmc_is_val_code(e.code)) b_put(b, e.code);
+    else if (e.type == CT_STR || cmc_is_str_code(e.code)) b_putf(b, "mochi_str(%s)", e.code);
     else if (cmc_is_numeric(e.type)) b_putf(b, "mochi_num((double)(%s))", e.code);
     else if (e.type == CT_BOOL) b_putf(b, "mochi_bool(%s)", e.code);
     else if (e.type == CT_NULL) b_put(b, "mochi_null()");
@@ -213,6 +245,7 @@ int expr_has_side_effect(CmcNode *n) {
     case N_ASSIGN: return 1;
     case N_UPDATE: return 1;
     case N_SEQ: return 1;
+    case N_UNARY: return 0;
     default: break;
     }
     if (n->kind == N_MEMBER && n->obj && expr_has_side_effect(n->obj)) return 1;

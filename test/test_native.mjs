@@ -22,9 +22,11 @@ console.log('--- generated C ---');
 console.log(c);
 
 // write + gcc + run
-const fs = await import('E:/sevm/native/mochinode_poke.dll');
-fs.writeFileSync('E:/cmochicode/build/mod_test.c', c);
-const { execSync } = await import('E:/sevm/native/mochinode_poke.dll');
-execSync('gcc -std=c99 -O2 -s -I E:/cmochicode/runtime E:/cmochicode/build/mod_test.c -o E:/cmochicode/build/mod_test.exe -lm');
+import * as std from 'mbjs:std';
+import { exec } from 'E:/sevm/.modrepos/mochinode/lib/process.js';
+std.writeFile('E:/cmochicode/build/mod_test.c', c);
+const gcc = 'C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.MCF.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin/gcc.exe';
+const build = exec(`"${gcc}" -std=c99 -O2 -s -I E:/cmochicode/runtime E:/cmochicode/build/mod_test.c -o E:/cmochicode/build/mod_test.exe -lm`);
+if (build.code !== 0) throw new Error(build.stdout);
 console.log('--- module-compiled binary output ---');
-console.log(execSync('E:/cmochicode/build/mod_test.exe').toString());
+console.log(exec('E:/cmochicode/build/mod_test.exe').stdout);

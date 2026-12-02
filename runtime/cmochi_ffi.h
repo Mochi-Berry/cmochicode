@@ -5,12 +5,22 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#ifdef CMC_BAKE_RESOLVE
+const char *cmochi_bake_resolve(const char *path);
+#define CMC_DL_OPEN(p)  ((void *)LoadLibraryA(cmochi_bake_resolve((const char *)(p))))
+#else
 #define CMC_DL_OPEN(p)  ((void *)LoadLibraryA((const char *)(p)))
+#endif
 #define CMC_DL_SYM(h,n) ((void *)GetProcAddress((HMODULE)(h), (const char *)(n)))
 #define CMC_DL_CLOSE(h) ((void)FreeLibrary((HMODULE)(h)))
 #else
 #include <dlfcn.h>
+#ifdef CMC_BAKE_RESOLVE
+const char *cmochi_bake_resolve(const char *path);
+#define CMC_DL_OPEN(p)  dlopen(cmochi_bake_resolve((const char *)(p)), RTLD_NOW | RTLD_LOCAL)
+#else
 #define CMC_DL_OPEN(p)  dlopen((const char *)(p), RTLD_NOW | RTLD_LOCAL)
+#endif
 #define CMC_DL_SYM(h,n) dlsym((void *)(h), (const char *)(n))
 #define CMC_DL_CLOSE(h) ((void)dlclose((void *)(h)))
 #endif

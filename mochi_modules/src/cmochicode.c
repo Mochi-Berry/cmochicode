@@ -19,12 +19,43 @@
  */
 #include "mbjs_runtime.h"
 #include "cmochi.h"
+#include "aot.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static MBJSRuntime rt;
+
+typedef MBJSValue (*NewArrayBufferCopyFn)(MBJSContext *, const uint8_t *, size_t);
+typedef uint8_t *(*GetArrayBufferFn)(MBJSContext *, size_t *, MBJSValueConst);
+
+static NewArrayBufferCopyFn p_new_array_buffer_copy;
+static GetArrayBufferFn p_get_array_buffer;
+
+static MBJSValue js_error(MBJSContext *ctx, const char *what);
+
+static const char *resolve_array_buffer_symbols(void) {
+#ifdef _WIN32
+    HMODULE h = GetModuleHandleA(NULL);
+    if (!h) return "GetModuleHandleA(NULL)";
+    p_new_array_buffer_copy = (NewArrayBufferCopyFn)(void *)GetProcAddress(h, "MBJS_NewArrayBufferCopy");
+    p_get_array_buffer = (GetArrayBufferFn)(void *)GetProcAddress(h, "MBJS_GetArrayBuffer");
+#else
+    void *h = dlopen(NULL, RTLD_NOW | RTLD_GLOBAL);
+    if (!h) return "dlopen(NULL)";
+    p_new_array_buffer_copy = (NewArrayBufferCopyFn)dlsym(h, "MBJS_NewArrayBufferCopy");
+    p_get_array_buffer = (GetArrayBufferFn)dlsym(h, "MBJS_GetArrayBuffer");
+#endif
+    if (!p_new_array_buffer_copy) return "MBJS_NewArrayBufferCopy";
+    if (!p_get_array_buffer) return "MBJS_GetArrayBuffer";
+    return NULL;
+}
+
+static MBJSValue js_ab(MBJSContext *ctx, const unsigned char *data, size_t len) {
+    if (!p_new_array_buffer_copy) return js_error(ctx, "ArrayBuffer ABI unavailable");
+    return p_new_array_buffer_copy(ctx, data, len);
+}
 
 static char *js_cstr_len(MBJSContext *ctx, MBJSValueConst v, size_t *out_len)
 {
@@ -157,13 +188,165 @@ static MBJSValue cmc_compile_file(MBJSContext *ctx, MBJSValueConst this_val,
     return out;
 }
 
+static int cmc_build_aot(const char *src, size_t srclen, int hints,
+                         const char *target, CmcAotBundle *out,
+                         char *err, size_t errcap) {
+    CmcArena arena;
+    CmcCtx cctx;
+    CmcNode *prog;
+    char *code;
+    memset(out, 0, sizeof *out);
+    cmc_arena_init(&arena);
+    memset(&cctx, 0, sizeof cctx);
+    cctx.arena = &arena;
+    cctx.allow_undefined = 1;
+    cctx.aot_hints = hints;
+    prog = cmc_parse(&cctx, src, srclen);
+    if (cctx.err_count) {
+        snprintf(err, errcap, "%s", cctx.errbuf);
+        cmc_arena_free(&arena);
+        return -1;
+    }
+    code = cmc_emit(&cctx, prog);
+    *out = cmc_aot_bundle(&cctx, prog, code, src, srclen,
+                          "<module>", target ? target : "native");
+    free(code);
+    cmc_arena_free(&arena);
+    return 0;
+}
+
+static void cmc_aot_opts(MBJSContext *ctx, int argc, MBJSValueConst *argv, int *hints,
+                         const char **target, char **target_buf) {
+    *hints = 0;
+    *target = "native";
+    *target_buf = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (MBJS_IsBool(argv[i])) {
+            *hints = MBJS_VALUE_GET_BOOL(argv[i]) ? 1 : 0;
+        } else if (MBJS_IsString(argv[i])) {
+            char *s = js_cstr_len(ctx, argv[i], NULL);
+            if (s) { free(*target_buf); *target_buf = s; *target = s; }
+        }
+    }
+}
+
+static MBJSValue cmc_emit_mbcc(MBJSContext *ctx, MBJSValueConst this_val,
+                               int argc, MBJSValueConst *argv) {
+    size_t srclen = 0;
+    char *src;
+    char err[512];
+    char *target_buf = NULL;
+    const char *target;
+    int hints;
+    CmcAotBundle b;
+    MBJSValue out;
+    (void)this_val;
+    if (argc < 1) return js_error(ctx, "emitMBCC needs a source string");
+    src = js_cstr_len(ctx, argv[0], &srclen);
+    if (!src) return js_error(ctx, "source conversion failed");
+    cmc_aot_opts(ctx, argc, argv, &hints, &target, &target_buf);
+    if (cmc_build_aot(src, srclen, hints, target, &b, err, sizeof err) != 0) {
+        free(src);
+        free(target_buf);
+        return js_error(ctx, err);
+    }
+    out = js_str(ctx, b.mbcc, strlen(b.mbcc));
+    cmc_aot_bundle_free(&b);
+    free(src);
+    free(target_buf);
+    return out;
+}
+
+static MBJSValue cmc_emit_mbc(MBJSContext *ctx, MBJSValueConst this_val,
+                              int argc, MBJSValueConst *argv) {
+    size_t srclen = 0;
+    char *src;
+    char err[512];
+    char *target_buf = NULL;
+    const char *target;
+    int hints;
+    CmcAotBundle b;
+    MBJSValue out;
+    (void)this_val;
+    if (argc < 1) return js_error(ctx, "emitMBC needs a source string");
+    src = js_cstr_len(ctx, argv[0], &srclen);
+    if (!src) return js_error(ctx, "source conversion failed");
+    cmc_aot_opts(ctx, argc, argv, &hints, &target, &target_buf);
+    if (cmc_build_aot(src, srclen, hints, target, &b, err, sizeof err) != 0) {
+        free(src);
+        free(target_buf);
+        return js_error(ctx, err);
+    }
+    out = js_ab(ctx, b.mbc.data, b.mbc.len);
+    cmc_aot_bundle_free(&b);
+    free(src);
+    free(target_buf);
+    return out;
+}
+
+static MBJSValue cmc_decompile(MBJSContext *ctx, MBJSValueConst this_val,
+                               int argc, MBJSValueConst *argv) {
+    size_t len = 0;
+    uint8_t *data;
+    char *text;
+    MBJSValue out;
+    (void)this_val;
+    if (argc < 1) return js_error(ctx, "decompile needs an ArrayBuffer");
+    data = p_get_array_buffer(ctx, &len, argv[0]);
+    if (!data) return js_error(ctx, "decompile needs an ArrayBuffer");
+    text = cmc_mbc_decompile(data, len);
+    if (!text) return js_error(ctx, "invalid .mbc container");
+    out = js_str(ctx, text, strlen(text));
+    free(text);
+    return out;
+}
+
+static MBJSValue cmc_read_mbc(MBJSContext *ctx, MBJSValueConst this_val,
+                              int argc, MBJSValueConst *argv) {
+    char *path;
+    CmcMbc mbc;
+    MBJSValue out;
+    (void)this_val;
+    if (argc < 1) return js_error(ctx, "readMBC needs a path");
+    path = js_cstr_len(ctx, argv[0], NULL);
+    if (!path) return js_error(ctx, "path conversion failed");
+    if (cmc_mbc_read(path, &mbc) != 0) {
+        free(path);
+        return js_error(ctx, "cannot read .mbc file");
+    }
+    out = js_ab(ctx, mbc.data, mbc.len);
+    cmc_mbc_free(&mbc);
+    free(path);
+    return out;
+}
+
+static MBJSValue cmc_save_mbc(MBJSContext *ctx, MBJSValueConst this_val,
+                              int argc, MBJSValueConst *argv) {
+    char *path;
+    size_t len = 0;
+    uint8_t *data;
+    CmcMbc mbc;
+    int rc;
+    (void)this_val;
+    if (argc < 2) return js_error(ctx, "saveMBC needs (path, ArrayBuffer)");
+    path = js_cstr_len(ctx, argv[0], NULL);
+    if (!path) return js_error(ctx, "path conversion failed");
+    data = p_get_array_buffer(ctx, &len, argv[1]);
+    if (!data) { free(path); return js_error(ctx, "saveMBC needs an ArrayBuffer"); }
+    mbc.data = data;
+    mbc.len = len;
+    rc = cmc_mbc_write(path, &mbc);
+    free(path);
+    return MBJS_NewBool(ctx, rc == 0);
+}
+
 static MBJSValue cmc_version(MBJSContext *ctx, MBJSValueConst this_val,
                              int argc, MBJSValueConst *argv)
 {
     (void)this_val;
     (void)argc;
     (void)argv;
-    return js_str(ctx, "0.1.0", 5);
+    return js_str(ctx, "0.2.0", 5);
 }
 
 /* Export table — file scope so cmc_mod_init can bind the VALUES with
@@ -171,9 +354,14 @@ static MBJSValue cmc_version(MBJSContext *ctx, MBJSValueConst this_val,
 static const MBJSCFunctionListEntry cmc_tab[] = {
     MBJS_CFUNC_DEF("compile", 1, cmc_compile),
     MBJS_CFUNC_DEF("compileFile", 1, cmc_compile_file),
+    MBJS_CFUNC_DEF("emitMBCC", 1, cmc_emit_mbcc),
+    MBJS_CFUNC_DEF("emitMBC", 1, cmc_emit_mbc),
+    MBJS_CFUNC_DEF("decompile", 1, cmc_decompile),
+    MBJS_CFUNC_DEF("readMBC", 1, cmc_read_mbc),
+    MBJS_CFUNC_DEF("saveMBC", 2, cmc_save_mbc),
     MBJS_CFUNC_DEF("version", 0, cmc_version),
 };
-#define CMC_TAB_N 3
+#define CMC_TAB_N 8
 
 /* mod_init callback — binds the function values into the module namespace.
  * MUST be non-NULL and return 0 (loader contract). */
@@ -187,6 +375,9 @@ MBJS_MODULE_EXTERN MBJSModuleDef *mbjs_init_module(MBJSContext *ctx,
 {
     const char *missing = mbjs_runtime_resolve(&rt);
     MBJSModuleDef *m;
+    if (missing)
+        return NULL;
+    missing = resolve_array_buffer_symbols();
     if (missing)
         return NULL;
     m = rt.NewCModule(ctx, name ? name : "cmochicode", cmc_mod_init);
