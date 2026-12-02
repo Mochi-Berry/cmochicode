@@ -1,6 +1,7 @@
 /* emit_helpers.c — growable buffers, string/number coercion, console folding.
  * Part of the stage-4 C99 emitter (see emit_internal.h). */
 #include "emit_internal.h"
+#include <math.h>
 
 void b_init(Buf *b) { b->cap = 256; b->s = (char *)malloc(b->cap); b->s[0] = 0; b->len = 0; }
 
@@ -133,6 +134,11 @@ void co_bool(Emit *em, Buf *b, EStr e) {
     else if (e.type == CT_STR) b_putf(b, "(%s[0] != 0)", e.code);
     else if (e.type == CT_ARR) b_putf(b, "((%s)->len > 0)", e.code);
     else if (e.type == CT_OBJ) b_putf(b, "(%s != NULL)", e.code);
+    else if (e.type == CT_DOUBLE)
+        /* A double can be NaN, which is falsy in JS but `NaN != 0` is true in
+         * C. Box it so mochi_val_bool applies the real ToBoolean (0 or NaN ->
+         * false) with a single evaluation — no temp is available inline. */
+        b_putf(b, "mochi_val_bool(mochi_num(%s))", e.code);
     else b_putf(b, "(%s != 0)", e.code);
 }
 
@@ -162,7 +168,8 @@ void member_base(Emit *em, Buf *b, EStr o) {
 }
 
 void num_lit(Buf *b, double v) {
-    if (v == (long long)v) {
+    if (v == 0.0 && signbit(v)) b_put(b, "-0.0");   /* keep the sign of -0.0 */
+    else if (v == (long long)v) {
         long long iv = (long long)v;
         if (iv >= INT32_MIN && iv <= INT32_MAX) b_putf(b, "%d", (int)iv);
         else b_putf(b, "%lldLL", iv);
@@ -175,6 +182,22 @@ void num_lit(Buf *b, double v) {
 void farg_push(Buf *fargs, const char *code) {
     if (fargs->len) b_put(fargs, ", ");
     b_put(fargs, code);
+}
+
+/* Build a wrapper string with a growable buffer. The fixed `char t[128]`
+ * buffers used to truncate long expressions (e.g. `o.b?.c ?? "x"` is ~140
+ * chars), silently corrupting the generated C; callers must free the result. */
+static char *wrapf(const char *fmt, ...) {
+    va_list ap, cp;
+    va_start(ap, fmt);
+    va_copy(cp, ap);
+    int n = vsnprintf(NULL, 0, fmt, cp);
+    va_end(cp);
+    if (n < 0) { va_end(ap); return strdup(""); }
+    char *tmp = (char *)malloc((size_t)n + 1);
+    vsnprintf(tmp, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    return tmp;
 }
 
 void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
@@ -199,10 +222,10 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
                 EStr ev = emit_expr(em, node->exprs[i]);
                 if (ev.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, ev.code); }
                 else if (ev.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, ev.code); }
-                else if (ev.type == CT_DOUBLE) { b_put(fmt, "%s"); char t[160]; snprintf(t, sizeof t, "mochi_fmt_num_js(%s)", ev.code); farg_push(fargs, t); }
+                else if (ev.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", ev.code); farg_push(fargs, t); free(t); }
                 else if (ev.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, ev.code); }
-                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "mochi_val_str(%s)", ev.code); farg_push(fargs, t); }
-                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "(%s ? \"true\" : \"false\")", ev.code); farg_push(fargs, t); }
+                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_str(%s)", ev.code); farg_push(fargs, t); free(t); }
+                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", ev.code); farg_push(fargs, t); free(t); }
                 else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, ev); farg_push(fargs, s.s); free(s.s); }
             }
         }
@@ -210,10 +233,10 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
     }
     if (e.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, e.code); }
     else if (e.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, e.code); }
-    else if (e.type == CT_DOUBLE) { b_put(fmt, "%s"); char t[160]; snprintf(t, sizeof t, "mochi_fmt_num_js(%s)", e.code); farg_push(fargs, t); }
+    else if (e.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", e.code); farg_push(fargs, t); free(t); }
     else if (e.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, e.code); }
-    else if (e.type == CT_BOOL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "(%s ? \"true\" : \"false\")", e.code); farg_push(fargs, t); }
-    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char t[128]; snprintf(t, sizeof t, "mochi_val_str(%s)", e.code); farg_push(fargs, t); }
+    else if (e.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", e.code); farg_push(fargs, t); free(t); }
+    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_str(%s)", e.code); farg_push(fargs, t); free(t); }
     else if (e.type == CT_NULL) { b_put(fmt, "null"); }
     else if (e.type == CT_UNDEF) { b_put(fmt, "undefined"); }
     else if (e.type == CT_ARR) {
@@ -228,8 +251,9 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
          * the overflow map for dk shapes; nested objects/arrays recurse), so
          * console.log(o) matches node including dynamic keys */
         b_put(fmt, "%s");
-        char t[160]; snprintf(t, sizeof t, "%s_str(%s)", e.struct_name, e.code);
+        char *t = wrapf("%s_str(%s)", e.struct_name, e.code);
         farg_push(fargs, t);
+        free(t);
     }
     else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, e); farg_push(fargs, s.s); free(s.s); }
 }

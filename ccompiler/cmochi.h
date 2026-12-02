@@ -320,6 +320,10 @@ int       cmc_var_escapes(CmcNode *fn, const char *name);
 /* Frontend: lex + parse -> program node. */
 CmcNode *cmc_parse(CmcCtx *ctx, const char *src, size_t len);
 
+/* BerryReOPT: build-time AST optimizer (constant folding, literal
+ * propagation, dead-code tail drop). Semantics-preserving; see opt.c. */
+void cmc_optimize(CmcCtx *ctx, CmcNode *program);
+
 /* Module resolution: node_modules / mochi_modules / manifest.json aware.
  * Returns an arena-owned resolved path when one exists, otherwise the
  * original specifier. */
