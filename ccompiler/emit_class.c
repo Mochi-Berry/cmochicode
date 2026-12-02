@@ -186,11 +186,14 @@ const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,
     const char *retty = (ret == CT_OBJ) ? NULL : cmc_type_name(ret);
     char retbuf[64];
     if (ret == CT_OBJ) { snprintf(retbuf, sizeof retbuf, "struct %s *", sn); retty = retbuf; }
-    b_putf(&sig, "static %s %s(struct %s *%s", retty, fnname, sn, thisname);
+    if (pr->is_static) b_putf(&sig, "static %s %s(", retty, fnname);
+    else b_putf(&sig, "static %s %s(struct %s *%s", retty, fnname, sn, thisname);
     cmc_env_push(&em->env, em->ctx->arena);
-    CmcSym *ts = cmc_env_decl(&em->env, "this", CT_OBJ, SYM_PARAM);
-    ts->cname = thisname;
-    ts->struct_name = sn;
+    if (!pr->is_static) {
+        CmcSym *ts = cmc_env_decl(&em->env, "this", CT_OBJ, SYM_PARAM);
+        ts->cname = thisname;
+        ts->struct_name = sn;
+    }
     for (int i = 0; i < np; i++) {
         CmcNode *pn = fn->params[i];
         const char *nm = (pn->kind == N_IDENT) ? pn->name :
@@ -202,7 +205,8 @@ const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,
             CmcType fp = class_param_type(fn ? fn->body : NULL, sn, nm);
             if (fp != CT_UNKNOWN) pt = fp;
         }
-        b_putf(&sig, ", %s %s", cmc_type_name(pt), nm);
+        if (!pr->is_static || i > 0) b_put(&sig, ", ");
+        b_putf(&sig, "%s %s", cmc_type_name(pt), nm);
         cmc_env_decl(&em->env, nm, pt, SYM_PARAM);
     }
     b_put(&sig, ") {");
@@ -230,6 +234,8 @@ const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,
 }
 
 void emit_class(Emit *em, CmcNode *n) {
+    CmcNode *save_class = em->cur_class;
+    em->cur_class = n;
     /* 1. discover fields from `this.x = ...` across every method body */
     const char **fnames = NULL; CmcNode **fvals = NULL; int nn = 0, cap = 0;
     for (int i = 0; i < n->nprops; i++) class_scan(n->props[i].value, &fnames, &fvals, &nn, &cap);
@@ -240,6 +246,10 @@ void emit_class(Emit *em, CmcNode *n) {
         for (int i = 0; i < snn; i++) if (strcmp(sc[i], f) == 0) return 1;
         return 0;
     }
+    if (getenv("CMC_DEBUG_CLASS"))
+        for (int i = 0; i < nn; i++)
+            fprintf(stderr, "[class-fields] %s: %s value_kind=%d\n", n->fname ? n->fname : "?",
+                    fnames[i], fvals[i] ? fvals[i]->kind : -1);
     /* 2. reuse the assignment rhs nodes so cmc_register_shape() infers real types */
     CmcNode *fake = (CmcNode *)cmc_arena_alloc(em->ctx->arena, sizeof(CmcNode));
     memset(fake, 0, sizeof(*fake));
@@ -262,6 +272,13 @@ void emit_class(Emit *em, CmcNode *n) {
         fake->props[i].computed = 0;
     }
     const char *sn = cmc_register_shape(em->ctx->arena, fake);
+    const char *base_cls = (n->obj && n->obj->kind == N_IDENT) ? n->obj->name : NULL;
+    const char *base_shape = NULL;
+    for (int i = 0; i < em->cl_n && base_cls; i++)
+        if (em->cl_name[i] && strcmp(em->cl_name[i], base_cls) == 0) {
+            base_shape = em->cl_struct[i]; break;
+        }
+    if (base_shape) cmc_shape_copy_fields(sn, base_shape);
     /* 3. lift each method; the constructor may have an empty body */
     const char *ctor = NULL;
     for (int i = 0; i < n->nprops; i++) {
@@ -275,10 +292,10 @@ void emit_class(Emit *em, CmcNode *n) {
         }
         const char *fnname = emit_class_method(em, n, &n->props[i], sn, hc);
         if (hc) ctor = fnname;
-        if (em->m_n < 64) {
-            CmcType rty = class_ret_type(fn ? fn->body : NULL, sn);
-            if (rty == CT_UNKNOWN || rty == CT_VOID) rty = CT_INT;
-            if (hc) rty = CT_VOID;
+        CmcType rty = class_ret_type(fn ? fn->body : NULL, sn);
+        if (rty == CT_UNKNOWN || rty == CT_VOID) rty = CT_INT;
+        if (hc) rty = CT_VOID;
+        if (!n->props[i].is_static && em->m_n < 64) {
             em->m_shape[em->m_n] = sn;
             em->m_field[em->m_n] = n->props[i].key;
             em->m_fn[em->m_n] = fnname;
@@ -286,22 +303,93 @@ void emit_class(Emit *em, CmcNode *n) {
             em->m_guarded[em->m_n] = 0;
             em->m_nparams[em->m_n] = fn ? fn->nparams : 0;
             em->m_ret[em->m_n] = rty;
+            em->m_is_getter[em->m_n] = n->props[i].is_getter;
+            em->m_is_setter[em->m_n] = n->props[i].is_setter;
             em->m_n++;
+        }
+        if (n->props[i].is_static && em->s_n < 32) {
+            em->s_cls[em->s_n] = n->fname;
+            em->s_field[em->s_n] = n->props[i].key;
+            em->s_fn[em->s_n] = fnname;
+            em->s_nparams[em->s_n] = fn ? fn->nparams : 0;
+            em->s_ret[em->s_n] = rty;
+            em->s_n++;
         }
     }
     /* 4. remember the class so `new Name(...)` can allocate + construct */
-    if (em->cl_n < 32) {
-        em->cl_name[em->cl_n] = n->fname;
-        em->cl_struct[em->cl_n] = sn;
-        em->cl_ctor[em->cl_n] = ctor;
-        em->cl_n++;
+    const char *ctor_shape = ctor ? sn : NULL;
+    if (!ctor && base_shape) {
+        for (int i = 0; i < em->cl_n; i++)
+            if (em->cl_struct[i] && strcmp(em->cl_struct[i], base_shape) == 0) {
+                ctor = em->cl_ctor[i];
+                ctor_shape = em->cl_ctor_shape[i];
+                break;
+            }
     }
+    if (em->cl_n < 32) {
+            em->cl_name[em->cl_n] = n->fname;
+            em->cl_struct[em->cl_n] = sn;
+            em->cl_ctor[em->cl_n] = ctor;
+            em->cl_base[em->cl_n] = base_cls;
+            em->cl_ctor_shape[em->cl_n] = ctor_shape;
+            em->cl_n++;
+            /* register the class name early so `var c = new Counter(...)` can
+             * copy the concrete struct instead of falling back to mochi_val */
+            if (n->fname) {
+                CmcSym *cs = cmc_env_lookup(&em->env, n->fname);
+                if (!cs || cs->kind != SYM_FUNC || !cs->struct_name) {
+                    CmcSym *cls = cmc_env_decl(&em->env, n->fname, CT_OBJ, SYM_FUNC);
+                    cls->struct_name = sn;
+                }
+            }
+        }
     free(fnames);
     free(fvals);
+    em->cur_class = save_class;
 }
 
 EStr emit_new(Emit *em, CmcNode *n) {
     const char *nm = (n->obj && n->obj->kind == N_IDENT) ? n->obj->name : "";
+    static const char *builtins[][2] = {
+        {"Map","map"},{"Set","set"},{"ArrayBuffer","arraybuffer"},
+        {"Uint8Array","uint8"},{"Proxy","proxy"},{"Error","error"},
+        {"Function","function"},{NULL,NULL}
+    };
+    for (int b = 0; builtins[b][0]; b++) {
+        if (strcmp(nm, builtins[b][0]) != 0) continue;
+        Buf call; b_init(&call);
+        b_putf(&call, "mochi_new_%s(", builtins[b][1]);
+        for (int k = 0; k < n->nargs; k++) {
+            if (k) b_put(&call, ", ");
+            EStr a = emit_expr(em, n->args[k]);
+            co_box(&call, a);
+        }
+        b_put(&call, ")");
+        return estr(call.s, CT_MOCHI_VAL, 0, 0, NULL);
+    }
+    int is_class = 0;
+    for (int i = 0; i < em->cl_n; i++)
+        if (!strcmp(em->cl_name[i], nm)) is_class = 1;
+    CmcSym *fs = is_class ? NULL : cmc_env_lookup(&em->env, nm);
+    if (fs && fs->kind == SYM_FUNC && nm && *nm) {
+        Buf call; b_init(&call);
+        b_putf(&call, "mochi_new_fn_instance(mochi_fn_box_n(__shim_%s, NULL, \"%s\")", nm, nm);
+        if (n->nargs) {
+            b_putf(&call, ", %d, ", n->nargs);
+            Buf argv; b_init(&argv);
+            b_put(&argv, "(mochi_val[]){");
+            for (int k = 0; k < n->nargs; k++) {
+                if (k) b_put(&argv, ", ");
+                EStr a = emit_expr(em, n->args[k]);
+                co_box(&argv, a);
+            }
+            b_put(&argv, "}");
+            b_put(&call, argv.s);
+            free(argv.s);
+        } else b_put(&call, ", 0, (mochi_val *)0");
+        b_put(&call, ")");
+        return estr(call.s, CT_MOCHI_VAL, 0, 0, NULL);
+    }
     for (int i = 0; i < em->cl_n; i++) {
         if (strcmp(em->cl_name[i], nm) != 0) continue;
         const char *sn = em->cl_struct[i];
@@ -312,7 +400,8 @@ EStr emit_new(Emit *em, CmcNode *n) {
         free(l.s);
         if (em->cl_ctor[i]) {
             Buf c; b_init(&c);
-            b_putf(&c, "%s(%s", em->cl_ctor[i], obj);
+            const char *csn = em->cl_ctor_shape[i] ? em->cl_ctor_shape[i] : sn;
+            b_putf(&c, "%s((struct %s *)%s", em->cl_ctor[i], csn, obj);
             for (int k = 0; k < n->nargs; k++) {
                 EStr a = emit_expr(em, n->args[k]);
                 b_put(&c, ", ");
@@ -324,8 +413,9 @@ EStr emit_new(Emit *em, CmcNode *n) {
             free(c.s);
         }
         flush_pre(em);
-        cmc_env_decl(&em->env, nm, CT_OBJ, SYM_FUNC);
+        CmcSym *cls = cmc_env_decl(&em->env, nm, CT_OBJ, SYM_FUNC);
+        cls->struct_name = sn;
         return estr(obj, CT_OBJ, 0, 1, sn);
     }
-    return estr("0", CT_OBJ, 0, 1, NULL);
+    return estr("mochi_null()", CT_MOCHI_VAL, 0, 0, NULL);
 }

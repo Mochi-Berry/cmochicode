@@ -19,11 +19,15 @@ typedef struct {
     Buf       out;
     Buf       structs;
     Buf       fn_extra;
+    Buf       fn_fwd;
+    Buf       mod_init;
     Buf       pre;
     int       indent;
-    int       need_math, need_string, need_stdint, need_ffi;
+    int       need_math, need_string, need_stdint, need_ffi, need_modules;
     int       tmp, fnid;
     CmcNode  *cur_fn;
+    CmcNode  *cur_class;
+    int       top_level;   /* emitting top-level statements into main() */
     const char *u_names[128];
     CmcType     u_types[128];
     int         u_n;
@@ -37,19 +41,27 @@ typedef struct {
     int        m_guarded[64];
     int        m_nparams[64];
     CmcType    m_ret[64];
+    int        m_is_getter[64];
+    int        m_is_setter[64];
     int         m_n;
+    const char *s_cls[32]; const char *s_field[32]; const char *s_fn[32];
+    int        s_nparams[32];
+    CmcType    s_ret[32];
+    int        s_n;
     const char *this_name;
     const char *cl_name[32]; const char *cl_struct[32]; const char *cl_ctor[32];
+    const char *cl_base[32]; const char *cl_ctor_shape[32];
     int         cl_n;
+    const char *gen_values;
     const char *cstr_name[64]; const char *cstr_val[64]; int cstr_count[64]; int cstr_n;
     const char *dk_shapes[64]; int dk_n;   /* shapes with runtime-key get/set helpers */
     const char *keys_shapes[64]; int keys_n;  /* shapes with a _keys helper */
     const char *asg_pairs[64]; int asg_n;      /* 'src|tgt' Object.assign helpers */
     /* closure capture: the current function's upvalue env (for nested arrows) */
     const char *cur_up;        /* "struct __up_<fn>" or NULL */
-    const char *cur_capt[16];  /* captured names */
-    CmcType     cur_capt_type[16];
-    int         cur_capt_ref[16];  /* captured by reference (shared cell) */
+    const char *cur_capt[64];  /* captured names */
+    CmcType     cur_capt_type[64];
+    int         cur_capt_ref[64];  /* captured by reference (shared cell) */
     int         cur_ncapt;
     /* by-reference capture cells: a `var` loop variable captured by a closure
      * is shared by all closures (JS `var` semantics), not snapshotted. */
@@ -74,11 +86,14 @@ void e_preline(Emit *em, const char *s);
 void flush_pre(Emit *em);
 const char *tmp_name(Emit *em, const char *base);
 void c_lit(Buf *b, const char *s);
+void c_lit_n(Buf *b, const char *s, size_t n);
 void co_num(Emit *em, Buf *b, EStr e);
 void co_int(Buf *b, EStr e);
 void co_str(Emit *em, Buf *b, EStr e);
 void co_bool(Emit *em, Buf *b, EStr e);
 void co_box(Buf *b, EStr e);
+int cmc_is_val_code(const char *s);
+int cmc_is_str_code(const char *s);
 void member_base(Emit *em, Buf *b, EStr o);
 void num_lit(Buf *b, double v);
 void farg_push(Buf *fargs, const char *code);
@@ -131,6 +146,8 @@ void emit_forof(Emit *em, CmcNode *n);
 void emit_forin(Emit *em, CmcNode *n);
 void emit_switch(Emit *em, CmcNode *n);
 void emit_stmt(Emit *em, CmcNode *n);
+void emit_import(Emit *em, CmcNode *n);
+void emit_export(Emit *em, CmcNode *n);
 CmcType fn_return_type(CmcNode *fn);
 int arrow_captures(Emit *em, CmcNode *arrow);
 int body_captures_name(Emit *em, CmcNode *body, const char *name);
@@ -147,5 +164,9 @@ void cmc_ffi_emit_args(Emit *em, Buf *b, const char *sig,
 void cmc_ffi_emit_var_decl(Emit *em, const char *cname, CmcType t);
 void cmc_ffi_emit_var_bind_stmts(Emit *em, Buf *out, const char *cname,
                                  const char *file, const char *sym, CmcType t);
+int cmc_ffi_call_parts(CmcNode *n, const char **file, const char **sym,
+                       const char **sig);
+CmcSym *cmc_ffi_declare_named(Emit *em, const char *name, const char *file,
+                              const char *sym, const char *sig);
 
 #endif /* CMC_EMIT_INTERNAL_H */

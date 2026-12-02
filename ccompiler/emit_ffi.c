@@ -1,5 +1,31 @@
 #include "emit_internal.h"
 
+int cmc_ffi_call_parts(CmcNode *n, const char **file, const char **sym,
+                       const char **sig) {
+    if (!n || n->kind != N_CALL || !n->obj || n->obj->kind != N_IDENT ||
+        !n->obj->name || strcmp(n->obj->name, "ffi") != 0 || n->nargs < 3 ||
+        !n->args[0] || n->args[0]->kind != N_STR ||
+        !n->args[1] || n->args[1]->kind != N_STR ||
+        !n->args[2] || n->args[2]->kind != N_STR) return 0;
+    if (file) *file = n->args[0]->str;
+    if (sym)  *sym  = n->args[1]->str;
+    if (sig)  *sig  = n->args[2]->str;
+    return 1;
+}
+
+CmcSym *cmc_ffi_declare_named(Emit *em, const char *name, const char *file,
+                              const char *sym, const char *sig) {
+    CmcType rt, at[16]; int na = 0;
+    cmc_ffi_parse_sig(sig, &rt, at, 16, &na);
+    CmcSym *fs = cmc_env_decl(&em->env, name, rt, SYM_FUNC);
+    fs->native_file = cmc_arena_strndup(em->ctx->arena, file, strlen(file));
+    fs->native_sym = cmc_arena_strndup(em->ctx->arena, sym, strlen(sym));
+    fs->native_sig = cmc_arena_strndup(em->ctx->arena, sig, strlen(sig));
+    fs->cname = name;
+    cmc_ffi_emit_decl(em, name, sig);
+    return fs;
+}
+
 static int ffi_type(const char *s, size_t n, CmcType *out) {
     if (n == 4 && memcmp(s, "void", 4) == 0) { *out = CT_VOID; return 1; }
     if (n == 2 && memcmp(s, "i8", 2) == 0) { *out = CT_INT; return 1; }
@@ -16,6 +42,7 @@ static int ffi_type(const char *s, size_t n, CmcType *out) {
     if (n == 4 && memcmp(s, "size", 4) == 0) { *out = CT_INT64; return 1; }
     if (n == 3 && memcmp(s, "f32", 3) == 0) { *out = CT_DOUBLE; return 1; }
     if (n == 3 && memcmp(s, "f64", 3) == 0) { *out = CT_DOUBLE; return 1; }
+    if (n == 6 && memcmp(s, "handle", 6) == 0) { *out = CT_OBJ; return 1; }
     if (n == 3 && memcmp(s, "ptr", 3) == 0) { *out = CT_STR; return 1; }
     if (n == 3 && memcmp(s, "str", 3) == 0) { *out = CT_STR; return 1; }
     if (n == 4 && memcmp(s, "char", 4) == 0) { *out = CT_STR; return 1; }
@@ -101,7 +128,8 @@ void cmc_ffi_emit_bind_stmts(Emit *em, Buf *out,
 }
 
 void cmc_ffi_emit_value(Emit *em, Buf *b, CmcType t, EStr e) {
-    if (t == CT_STR) co_str(em, b, e);
+    if (t == CT_OBJ) b_put(b, e.code);
+    else if (t == CT_STR) co_str(em, b, e);
     else if (t == CT_DOUBLE) co_num(em, b, e);
     else {
         Buf n; b_init(&n);

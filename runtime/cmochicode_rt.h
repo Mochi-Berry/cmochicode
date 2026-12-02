@@ -83,31 +83,56 @@ static void mochi_throw(const char *msg) {
 
 /* ---------- tagged value + dynamic array ---------- */
 typedef struct { unsigned char t; double n; const char *s; void *p; } mochi_val;
+static inline const char *mochi_val_str(mochi_val v);
 static mochi_val mochi_undef(void);
+static mochi_val mochi_last_thrown_value;
 /* ---------- first-class function values ---------- */
 typedef mochi_val (*mochi_fn_ptr)(int argc, mochi_val *argv, void *env);
-typedef struct { mochi_fn_ptr fn; void *env; const char *name; } mochi_fnrec;
+#define CMC_FN_MAGIC 0x4d434646u
+typedef struct MochiMapEntry MochiMapEntry;
+typedef struct { MochiMapEntry *head; MochiMapEntry *tail; size_t len; } mochi_map;
+typedef struct { unsigned magic; mochi_fn_ptr fn; void *env; const char *name; mochi_map *props; } mochi_fnrec;
+#define CMC_FN_CACHE_MAX 128
+typedef struct { mochi_fn_ptr fn; void *env; mochi_val v; } CmcFnCache;
+static CmcFnCache cmc_fn_cache[CMC_FN_CACHE_MAX];
+static int cmc_fn_cache_n = 0;
 static mochi_val mochi_fn_box_n(mochi_fn_ptr fn, void *env, const char *name) {
+    for (int i = 0; i < cmc_fn_cache_n; i++)
+        if (cmc_fn_cache[i].fn == fn && cmc_fn_cache[i].env == env) return cmc_fn_cache[i].v;
     mochi_fnrec *r = (mochi_fnrec *)CMC_ALLOC(sizeof(mochi_fnrec));
-    r->fn = fn; r->env = env; r->name = name;
-    mochi_val v; v.t = 5; v.n = 0; v.s = NULL; v.p = r; return v;
+    r->magic = CMC_FN_MAGIC; r->fn = fn; r->env = env; r->name = name;
+    r->props = NULL;
+    mochi_val v; v.t = 5; v.n = 0; v.s = NULL; v.p = r;
+    if (cmc_fn_cache_n < CMC_FN_CACHE_MAX)
+        cmc_fn_cache[cmc_fn_cache_n++] = (CmcFnCache){ fn, env, v };
+    return v;
 }
 static mochi_val mochi_fn_box(mochi_fn_ptr fn, void *env) {
     return mochi_fn_box_n(fn, env, NULL);
 }
 static mochi_val mochi_call(mochi_val v, int argc, mochi_val *argv) {
-    if (v.t == 5 && v.p)
+    if (v.t == 5 && v.p && ((mochi_fnrec *)v.p)->magic == CMC_FN_MAGIC)
         return ((mochi_fnrec *)v.p)->fn(argc, argv, ((mochi_fnrec *)v.p)->env);
     fprintf(stderr, "TypeError: not a function\n");
     return mochi_undef();
 }
 static mochi_val mochi_undef(void);
+/* ---------- dynamic `this` binding ---------- */
+#define CMC_THIS_MAX 32
+static mochi_val mochi_this_stack[CMC_THIS_MAX];
+static int mochi_this_depth = 0;
+static mochi_val mochi_this(void) {
+    return mochi_this_depth > 0 ? mochi_this_stack[mochi_this_depth - 1] : mochi_undef();
+}
+static void mochi_push_this(mochi_val v) {
+    if (mochi_this_depth < CMC_THIS_MAX) mochi_this_stack[mochi_this_depth++] = v;
+}
+static void mochi_pop_this(void) { if (mochi_this_depth > 0) mochi_this_depth--; }
 /* ---------- dynamic string-key map (overflow storage) ---------- */
 /* A shape object may need to hold keys that were only ever written through a
  * runtime expression (obj[k] = v): the static struct fields are checked
  * first, then this lazily-allocated map keeps the rest. */
-typedef struct MochiMapEntry { const char *key; mochi_val val; struct MochiMapEntry *next; } MochiMapEntry;
-typedef struct { MochiMapEntry *head; MochiMapEntry *tail; size_t len; } mochi_map;
+struct MochiMapEntry { const char *key; mochi_val val; struct MochiMapEntry *next; };
 static const char *mochi_map_strdup(const char *s) {
     size_t n = strlen(s) + 1; char *d = (char *)CMC_ALLOC(n); memcpy(d, s, n); return d;
 }
@@ -147,13 +172,344 @@ static void mochi_map_del(mochi_map *m, const char *k) {
 }
 static size_t mochi_map_len(mochi_map *m) { return m ? m->len : 0; }
 
-
+/* ---------- module-shaped dynamic objects ---------- */
+/* Node/mochi module values and unresolved external values are represented as
+ * boxed CmcModule objects so arbitrary property reads/writes and method calls
+ * lower to valid C instead of a bogus struct-field access. */
+typedef struct CmcModule { unsigned magic; mochi_map *map; } CmcModule;
+#define CMC_MODULE_MAGIC 0x4d434d44u
+static int mochi_is_module(mochi_val v) {
+    return v.t == 5 && v.p && ((CmcModule *)v.p)->magic == CMC_MODULE_MAGIC;
+}
+static int mochi_is_fn(mochi_val v) {
+    return v.t == 5 && v.p && ((mochi_fnrec *)v.p)->magic == CMC_FN_MAGIC;
+}
+extern CmcModule *cmc_runtime_current(void);
+extern CmcModule *cmc_runtime_require(const char *id);
+static CmcModule *mochi_module_new(void) {
+    CmcModule *m = (CmcModule *)CMC_ALLOC(sizeof(CmcModule));
+    m->magic = CMC_MODULE_MAGIC;
+    m->map = mochi_map_new();
+    return m;
+}
+static mochi_val mochi_module_get(CmcModule *m, const char *k) {
+    if (!m) return mochi_undef();
+    if (!m->map) m->map = mochi_map_new();
+    return mochi_map_get(m->map, k);
+}
+static void mochi_module_set(CmcModule *m, const char *k, mochi_val v) {
+    if (!m) return;
+    if (!m->map) m->map = mochi_map_new();
+    mochi_map_set(m->map, k, v);
+}
+/* adapters let statically shaped C structs act as dynamic JS objects */
+#define CMC_OBJ_ADAPTER_MAX 128
+typedef struct { void *ptr; CmcModule *adapter; } CmcObjAdapter;
+static CmcObjAdapter cmc_obj_adapters[CMC_OBJ_ADAPTER_MAX];
+static int cmc_obj_adapter_n = 0;
+static CmcModule *mochi_obj_adapter(void *ptr, int create) {
+    if (!ptr) return NULL;
+    for (int i = 0; i < cmc_obj_adapter_n; i++)
+        if (cmc_obj_adapters[i].ptr == ptr) return cmc_obj_adapters[i].adapter;
+    if (!create || cmc_obj_adapter_n >= CMC_OBJ_ADAPTER_MAX) return NULL;
+    CmcModule *m = mochi_module_new();
+    cmc_obj_adapters[cmc_obj_adapter_n].ptr = ptr;
+    cmc_obj_adapters[cmc_obj_adapter_n].adapter = m;
+    cmc_obj_adapter_n++;
+    return m;
+}
+static void mochi_obj_adapter_set(void *ptr, const char *k, mochi_val v) {
+    CmcModule *m = mochi_obj_adapter(ptr, 1);
+    if (m) mochi_module_set(m, k, v);
+}
+static void mochi_throw_value(mochi_val v) {
+    mochi_last_thrown_value = v;
+    const char *msg = mochi_val_str(v);
+    if (mochi_is_module(v)) {
+        mochi_val mv = mochi_module_get((CmcModule *)v.p, "message");
+        if (mv.t == 1 && mv.s) msg = mv.s;
+    }
+    mochi_throw(msg);
+}
+static mochi_val mochi_module_call(CmcModule *m, const char *k, int argc, mochi_val *argv) {
+    mochi_val f = mochi_module_get(m, k);
+    if (f.t == 5 && f.p) return mochi_call(f, argc, argv);
+    return mochi_undef();
+}
+static mochi_val mochi_json_val_str(const char *s) {
+    mochi_val x; x.t = 1; x.n = 0; x.s = s; x.p = 0; return x;
+}
+static mochi_val mochi_json_val_num(double n) {
+    mochi_val x; x.t = 0; x.n = n; x.s = 0; x.p = 0; return x;
+}
+static CmcModule *mochi_json_parse(const char *src);
+static const char *mochi_json_stringify(CmcModule *m);
+static inline const char *mochi_val_str(mochi_val v);
 typedef struct { int len, cap; mochi_val *items; } mochi_array;
+static inline const char *mochi_array_json(mochi_array *a);
+static inline mochi_val mochi_num(double v);
+static inline mochi_val mochi_str(const char *v);
+static inline mochi_val mochi_arr_box(mochi_array *a);
+static inline double mochi_val_num(mochi_val v);
+static inline const char *mochi_substring(const char *s, int st, int en);
+static inline int mochi_index_of(const char *s, const char *needle, int from);
+static inline mochi_array *mochi_split(const char *s, const char *sep);
+static mochi_val mochi_array_get(mochi_array *a, int i);
+static mochi_array *mochi_arr_or_empty(mochi_val v);
+static inline mochi_array *mochi_array_slice(mochi_array *a, int s, int e);
+static inline void mochi_array_push(mochi_array *a, mochi_val v);
+static inline int mochi_val_is_nullish(mochi_val v);
+static inline int mochi_val_is_undef(mochi_val v);
+static inline int mochi_val_is_null(mochi_val v);
+static inline int mochi_val_is_num(mochi_val v);
+static inline int mochi_val_is_str(mochi_val v);
+static inline int mochi_val_is_bool(mochi_val v);
+static inline int mochi_val_is_array(mochi_val v);
+static inline int mochi_val_is_fn(mochi_val v);
+static inline int mochi_val_is_obj(mochi_val v);
+static inline const char *mochi_val_typeof(mochi_val v);
+static inline mochi_val mochi_bool(int b);
+static inline mochi_val mochi_obj_box(void *o);
+static mochi_val mochi_builtin_obj(const char *name);
+static mochi_val mochi_val_get(mochi_val v, const char *k);
+static mochi_val mochi_invoke(mochi_val fn, mochi_val self, int argc, mochi_val *argv) {
+    mochi_push_this(self);
+    mochi_val r = mochi_call(fn, argc, argv);
+    mochi_pop_this();
+    return r;
+}
+static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val *argv) {
+    if (mochi_is_module(v)) {
+        CmcModule *m = (CmcModule *)v.p;
+        mochi_val nv = mochi_module_get(m, "__name");
+        const char *nm = nv.t == 1 ? nv.s : "";
+        if (!strcmp(nm, "console") && !strcmp(k, "log")) {
+            for (int i = 0; i < argc; i++) {
+                if (i) fputc(' ', stdout);
+                fputs(mochi_val_str(argv[i]), stdout);
+            }
+            fputc('\n', stdout);
+            return mochi_undef();
+        }
+        if (!strcmp(nm, "Map")) {
+            if (!strcmp(k, "set") && argc >= 2) {
+                mochi_module_set(m, mochi_val_str(argv[0]), argv[1]);
+                return v;
+            }
+            if (!strcmp(k, "get") && argc >= 1) return mochi_module_get(m, mochi_val_str(argv[0]));
+            if (!strcmp(k, "has") && argc >= 1)
+                return mochi_bool(mochi_map_has(m->map, mochi_val_str(argv[0])));
+        }
+        if (!strcmp(nm, "Reflect")) {
+            if (!strcmp(k, "has") && argc >= 2) {
+                mochi_val o = argv[0], keyv = argv[1];
+                const char *key = mochi_val_str(keyv);
+                if (mochi_is_module(o) && mochi_map_has(((CmcModule *)o.p)->map, key)) return mochi_bool(1);
+                if (mochi_is_fn(o) && ((mochi_fnrec *)o.p)->props &&
+                    mochi_map_has(((mochi_fnrec *)o.p)->props, key)) return mochi_bool(1);
+                if (o.t == 5 && o.p && !mochi_is_module(o) && !mochi_is_fn(o)) {
+                    CmcModule *ad = mochi_obj_adapter(o.p, 0);
+                    if (ad && mochi_map_has(ad->map, key)) return mochi_bool(1);
+                }
+                return mochi_bool(0);
+            }
+            if (!strcmp(k, "get") && argc >= 2) return mochi_val_get(argv[0], mochi_val_str(argv[1]));
+        }
+        if (!strcmp(nm, "Array") && !strcmp(k, "from") && argc >= 1) {
+            mochi_val src = argv[0];
+            if (mochi_is_module(src)) {
+                mochi_val iv = mochi_module_get((CmcModule *)src.p, "__items");
+                if (iv.t == 4 && iv.p) return iv;
+            }
+            return mochi_arr_box(mochi_array_slice(mochi_arr_or_empty(src), 0, mochi_arr_or_empty(src)->len));
+        }
+        mochi_val f = mochi_module_get(m, k);
+        if (!mochi_is_fn(f)) {
+            mochi_val proto = mochi_module_get(m, "__proto");
+            if (mochi_is_module(proto)) f = mochi_module_get((CmcModule *)proto.p, k);
+        }
+        if (mochi_is_fn(f)) return mochi_invoke(f, v, argc, argv);
+        return mochi_undef();
+    }
+    if (v.t == 4 && v.p) {
+        mochi_array *a = (mochi_array *)v.p;
+        if (!strcmp(k, "join")) {
+            const char *sep = argc > 0 ? mochi_val_str(argv[0]) : ",";
+            size_t cap = 64, off = 0;
+            for (int i = 0; i < a->len; i++) cap += strlen(mochi_val_str(a->items[i])) + strlen(sep) + 1;
+            char *out = (char *)CMC_ALLOC(cap);
+            out[0] = 0;
+            for (int i = 0; i < a->len && off + 8 < cap; i++) {
+                if (i) { size_t n = strlen(sep); memcpy(out + off, sep, n); off += n; }
+                const char *s = mochi_val_str(a->items[i]);
+                size_t n = strlen(s);
+                if (off + n + 1 >= cap) n = cap - off - 1;
+                memcpy(out + off, s, n); off += n;
+            }
+            out[off] = 0;
+            return mochi_str(out);
+        }
+        if (!strcmp(k, "push") && argc > 0) { mochi_array_push(a, argv[0]); return mochi_num(a->len); }
+        if (!strcmp(k, "pop") && a->len > 0) return a->items[--a->len];
+        return mochi_undef();
+    }
+    if (v.t == 1) {
+        const char *s = v.s ? v.s : "";
+        if (!strcmp(k, "split"))
+            return mochi_arr_box(mochi_split(s, argc > 0 ? mochi_val_str(argv[0]) : " "));
+        if (!strcmp(k, "indexOf"))
+            return mochi_num((double)mochi_index_of(s, argc > 0 ? mochi_val_str(argv[0]) : "", 0));
+        if (!strcmp(k, "substring") || !strcmp(k, "slice")) {
+            int a = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+            int b = argc > 1 ? (int)mochi_val_num(argv[1]) : (int)strlen(s);
+            return mochi_str(mochi_substring(s, a, b));
+        }
+        if (!strcmp(k, "toString")) return mochi_str(s);
+    }
+    if (v.t == 5 && v.p && !mochi_is_module(v) && !mochi_is_fn(v)) {
+        CmcModule *ad = mochi_obj_adapter(v.p, 0);
+        if (ad) {
+            mochi_val f = mochi_module_get(ad, k);
+            if (mochi_is_fn(f)) return mochi_invoke(f, v, argc, argv);
+        }
+    }
+    if (mochi_is_fn(v)) {
+        if (!strcmp(k, "call") && argc > 0)
+            return mochi_invoke(v, argv[0], argc - 1, argv + 1);
+        if (!strcmp(k, "apply") && argc > 1)
+            return mochi_invoke(v, argv[0], mochi_arr_or_empty(argv[1])->len,
+                                mochi_arr_or_empty(argv[1])->items);
+        if (!strcmp(k, "bind") && argc > 0) {
+            mochi_val b = mochi_builtin_obj("BoundFunction");
+            mochi_module_set((CmcModule *)b.p, "__fn", v);
+            mochi_module_set((CmcModule *)b.p, "__this", argv[0]);
+            return b;
+        }
+        return mochi_invoke(v, mochi_undef(), argc, argv);
+    }
+    return mochi_call(v, argc, argv);
+}
+static mochi_val mochi_val_get(mochi_val v, const char *k) {
+    if (!k) return mochi_undef();
+    if (mochi_is_fn(v)) {
+        mochi_fnrec *f = (mochi_fnrec *)v.p;
+        if (!f->props) f->props = mochi_map_new();
+        if (!strcmp(k, "prototype")) {
+            mochi_val p = mochi_map_get(f->props, "prototype");
+            if (!mochi_is_module(p)) {
+                p = mochi_obj_box(mochi_module_new());
+                mochi_map_set(f->props, "prototype", p);
+            }
+            return p;
+        }
+        return mochi_map_get(f->props, k);
+    }
+    if (mochi_is_module(v)) {
+        CmcModule *m = (CmcModule *)v.p;
+        mochi_val nv = mochi_module_get(m, "__name");
+        const char *nm = nv.t == 1 ? nv.s : "";
+        if (!strcmp(nm, "Proxy") && strcmp(k, "__name")) {
+            mochi_val h = mochi_module_get(m, "__handler");
+            mochi_val t = mochi_module_get(m, "__target");
+            mochi_val get = mochi_val_get(h, "get");
+            if (mochi_is_fn(get)) {
+                mochi_val a[3] = { t, mochi_str(k), t };
+                return mochi_invoke(get, h, 3, a);
+            }
+        }
+        if (!strcmp(nm, "Set") && !strcmp(k, "size")) {
+            mochi_val iv = mochi_module_get(m, "__items");
+            return mochi_num(iv.t == 4 && iv.p ? (double)((mochi_array *)iv.p)->len : 0);
+        }
+        if (!strcmp(nm, "ArrayBuffer") && !strcmp(k, "byteLength")) {
+            mochi_val iv = mochi_module_get(m, "__items");
+            return mochi_num(iv.t == 4 && iv.p ? (double)((mochi_array *)iv.p)->len : 0);
+        }
+        if (!strcmp(nm, "Uint8Array")) {
+            mochi_val b = mochi_module_get(m, "__buf");
+            mochi_val iv = mochi_is_module(b) ? mochi_module_get((CmcModule *)b.p, "__items") : mochi_undef();
+            mochi_array *a = iv.t == 4 && iv.p ? (mochi_array *)iv.p : NULL;
+            if (!strcmp(k, "length") || !strcmp(k, "byteLength")) return mochi_num(a ? (double)a->len : 0);
+            int idx = atoi(k);
+            if (a && idx >= 0 && idx < a->len) return a->items[idx];
+            return mochi_undef();
+        }
+        mochi_val out = mochi_module_get(m, k);
+        if (mochi_val_is_nullish(out)) {
+            mochi_val proto = mochi_module_get(m, "__proto");
+            if (mochi_is_module(proto)) out = mochi_val_get(proto, k);
+        }
+        return out;
+    }
+    if (v.t == 4 && v.p && k) return mochi_array_get((mochi_array *)v.p, (int)atoi(k));
+    if (v.t == 5 && v.p && !mochi_is_module(v) && !mochi_is_fn(v)) {
+        CmcModule *ad = mochi_obj_adapter(v.p, 0);
+        if (ad) return mochi_module_get(ad, k);
+    }
+    return mochi_undef();
+}
+static void mochi_val_set(mochi_val v, const char *k, mochi_val x) {
+    if (!k) return;
+    if (mochi_is_fn(v)) {
+        mochi_fnrec *f = (mochi_fnrec *)v.p;
+        if (!f->props) f->props = mochi_map_new();
+        mochi_map_set(f->props, k, x);
+        return;
+    }
+    if (mochi_is_module(v)) {
+        CmcModule *m = (CmcModule *)v.p;
+        mochi_val nv = mochi_module_get(m, "__name");
+        const char *nm = nv.t == 1 ? nv.s : "";
+        if (!strcmp(nm, "Uint8Array")) {
+            mochi_val b = mochi_module_get(m, "__buf");
+            mochi_val iv = mochi_is_module(b) ? mochi_module_get((CmcModule *)b.p, "__items") : mochi_undef();
+            mochi_array *a = iv.t == 4 && iv.p ? (mochi_array *)iv.p : NULL;
+            int idx = atoi(k);
+            if (a && idx >= 0 && idx < a->len) { a->items[idx] = mochi_num(mochi_val_num(x)); return; }
+        }
+        mochi_module_set(m, k, x);
+    }
+}
+static mochi_val mochi_val_call_method(mochi_val v, const char *k, int argc, mochi_val *argv) {
+    mochi_val f = mochi_val_get(v, k);
+    if (mochi_is_fn(f)) return mochi_invoke(f, v, argc, argv);
+    return mochi_undef();
+}
+
+
 static inline mochi_val mochi_num(double v)      { mochi_val x; x.t=0; x.n=v; x.s=0; x.p=0; return x; }
 static inline mochi_val mochi_str(const char *v) { mochi_val x; x.t=1; x.n=0; x.s=v; x.p=0; return x; }
 static inline mochi_val mochi_bool(int b)        { mochi_val x; x.t=2; x.n=b; x.s=0; x.p=0; return x; }
 static inline mochi_val mochi_null(void)         { mochi_val x; x.t=3; x.n=0; x.s=0; x.p=0; return x; }
 static inline mochi_val mochi_undef(void)        { mochi_val x; x.t=6; x.n=0; x.s=0; x.p=0; return x; }
+static inline int mochi_val_is_nullish(mochi_val v) { return v.t == 3 || v.t == 6; }
+/* ---------- runtime type predicates (dynamic typing) ----------
+ * tags: 0=number 1=string 2=bool 3=null 4=array 5=object 6=undefined
+ * A boxed `function` shares tag 5 with plain objects, so the predicate
+ * family distinguishes them through the function-record magic. */
+static inline int mochi_val_is_undef (mochi_val v) { return v.t == 6; }
+static inline int mochi_val_is_null  (mochi_val v) { return v.t == 3; }
+static inline int mochi_val_is_num   (mochi_val v) { return v.t == 0; }
+static inline int mochi_val_is_str   (mochi_val v) { return v.t == 1; }
+static inline int mochi_val_is_bool  (mochi_val v) { return v.t == 2; }
+static inline int mochi_val_is_array (mochi_val v) { return v.t == 4; }
+static inline int mochi_val_is_fn(mochi_val v)    { return mochi_is_fn(v); }
+static inline int mochi_val_is_callable(mochi_val v) { return mochi_is_fn(v); }
+static inline int mochi_val_is_obj(mochi_val v) { return v.t == 5 && !mochi_is_fn(v); }
+/* runtime `typeof` for boxed values — emitted when the operand's C type is not
+ * known statically, so the answer cannot be folded away at compile time */
+static inline const char *mochi_val_typeof(mochi_val v) {
+    switch (v.t) {
+        case 0:  return "number";
+        case 1:  return "string";
+        case 2:  return "boolean";
+        case 3:  return "object";   /* typeof null === "object" (JS quirk) */
+        case 4:  return "object";
+        case 6:  return "undefined";
+        default: break;
+    }
+    return mochi_is_fn(v) ? "function" : "object";
+}
 static inline mochi_val mochi_arr_box(mochi_array *a){ mochi_val x; x.t=4; x.n=0; x.s=0; x.p=a; return x; }
 static inline mochi_val mochi_obj_box(void *o)   { mochi_val x; x.t=5; x.n=0; x.s=0; x.p=o; return x; }
 static inline double mochi_val_num(mochi_val v)  {
@@ -166,6 +522,10 @@ static inline double mochi_val_num(mochi_val v)  {
  * numbers/bools/null bare — what JSON.stringify emits. */
 static inline const char *mochi_val_str(mochi_val v);
 static inline const char *mochi_val_json(mochi_val v){
+    if (v.t==5 && v.p && ((CmcModule *)v.p)->magic == CMC_MODULE_MAGIC)
+        return mochi_json_stringify((CmcModule *)v.p);
+    if (v.t==1 && v.s && (v.s[0]=='{' || v.s[0]=='[')) return v.s;
+    if (v.t==4 && v.p) return mochi_array_json((mochi_array *)v.p);
     if (v.t==1) {
         static char sb[4][512]; static int si=0; si=(si+1)&3;
         int n = snprintf(sb[si], 512, "\"");
@@ -212,15 +572,126 @@ static inline const char *mochi_val_str(mochi_val v){
     if (v.t==0) { return mochi_fmt_num_js(v.n); }
     if (v.t==2) return v.n ? "true" : "false";
     if (v.t==3) return "null";
-    if (v.t==5 && v.p) {
+    if (v.t==4 && v.p) {
+        mochi_array *a = (mochi_array *)v.p;
+        static char abuf[4096];
+        int off = 0;
+        for (size_t i = 0; i < a->len && off < (int)sizeof(abuf) - 1; i++) {
+            if (i) off += snprintf(abuf + off, sizeof(abuf) - off, ",");
+            const char *s = mochi_val_str(a->items[i]);
+            off += snprintf(abuf + off, sizeof(abuf) - off, "%s", s);
+        }
+        abuf[off] = 0;
+        return abuf;
+    }
+    if (mochi_is_module(v)) {
+        CmcModule *m = (CmcModule *)v.p;
+        mochi_val nmv = mochi_module_get(m, "__name");
+        const char *nm = nmv.t == 1 && nmv.s ? nmv.s : "";
+        if (!strcmp(nm, "Error")) {
+            mochi_val mv = mochi_module_get(m, "message");
+            if (mv.t == 1 && mv.s) return mv.s;
+        }
+        return "[object Object]";
+    }
+    if (mochi_is_fn(v)) {
         const char *nm = ((mochi_fnrec *)v.p)->name;
         static char fb[64];
         if (nm) { snprintf(fb, sizeof fb, "[Function: %s]", nm); return fb; }
         return "[Function]";
     }
-    if (v.t==5) return "[Function]";
+    if (v.t==5) return "[object Object]";
     if (v.t==6) return "undefined";
     return "";
+}
+/* tiny expression evaluator used by eval() and dynamically built Function() */
+static void cmc_ev_ws(const char **p) {
+    while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
+}
+static mochi_val cmc_ev_expr(const char **p);
+static mochi_val cmc_ev_factor(const char **p) {
+    cmc_ev_ws(p);
+    if (**p == '(') {
+        (*p)++;
+        mochi_val v = cmc_ev_expr(p);
+        cmc_ev_ws(p);
+        if (**p == ')') (*p)++;
+        return v;
+    }
+    if (**p == '"' || **p == '\'') {
+        char q = *(*p)++;
+        char buf[512]; int n = 0;
+        while (**p && **p != q && n < 510) buf[n++] = *(*p)++;
+        if (**p == q) (*p)++;
+        buf[n] = 0;
+        return mochi_str(mochi_map_strdup(buf));
+    }
+    if (isdigit((unsigned char)**p) || **p == '-' || **p == '.') {
+        char *end = NULL;
+        double d = strtod(*p, &end);
+        if (end != *p) { *p = end; return mochi_num(d); }
+    }
+    if (isalpha((unsigned char)**p)) {
+        char id[64]; int n = 0;
+        while (isalnum((unsigned char)**p) && n < 62) id[n++] = *(*p)++;
+        id[n] = 0;
+        if (!strcmp(id, "true")) return mochi_bool(1);
+        if (!strcmp(id, "false")) return mochi_bool(0);
+        if (!strcmp(id, "null")) return mochi_null();
+        return mochi_undef();
+    }
+    if (**p) (*p)++;
+    return mochi_undef();
+}
+static mochi_val cmc_ev_term(const char **p) {
+    mochi_val a = cmc_ev_factor(p);
+    for (;;) {
+        cmc_ev_ws(p);
+        char op = **p;
+        if (op != '*' && op != '/') break;
+        (*p)++;
+        mochi_val b = cmc_ev_factor(p);
+        if (op == '*') a = mochi_num(mochi_val_num(a) * mochi_val_num(b));
+        else a = mochi_num(mochi_val_num(a) / mochi_val_num(b));
+    }
+    return a;
+}
+static mochi_val cmc_ev_expr(const char **p) {
+    mochi_val a = cmc_ev_term(p);
+    for (;;) {
+        cmc_ev_ws(p);
+        char op = **p;
+        if (op != '+' && op != '-') break;
+        (*p)++;
+        mochi_val b = cmc_ev_term(p);
+        if (op == '-') a = mochi_num(mochi_val_num(a) - mochi_val_num(b));
+        else if (a.t == 1 && b.t == 1) {
+            size_t la = strlen(a.s), lb = strlen(b.s);
+            char *s = (char *)CMC_ALLOC(la + lb + 1);
+            memcpy(s, a.s, la); memcpy(s + la, b.s, lb + 1);
+            a = mochi_str(mochi_map_strdup(s));
+            free(s);
+        } else a = mochi_num(mochi_val_num(a) + mochi_val_num(b));
+    }
+    return a;
+}
+static mochi_val mochi_eval_src(const char *src) {
+    if (!src) return mochi_undef();
+    const char *p = src;
+    cmc_ev_ws(&p);
+    if (!strncmp(p, "return", 6)) {
+        p += 6;
+        cmc_ev_ws(&p);
+    }
+    return cmc_ev_expr(&p);
+}
+static mochi_val cmc_dynamic_fn_shim(int argc, mochi_val *argv, void *env) {
+    (void)argc; (void)argv;
+    return mochi_eval_src((const char *)env);
+}
+static mochi_val mochi_new_function(mochi_val bodyv) {
+    const char *body = bodyv.t == 1 && bodyv.s ? bodyv.s : "";
+    return mochi_fn_box_n(cmc_dynamic_fn_shim, (void *)mochi_map_strdup(body), "anonymous");
 }
 /* JS equality on tagged values.
  * strict (===): same tag, then value — strings by content, numbers/bools by
@@ -237,7 +708,24 @@ static inline int mochi_val_strict_eq(mochi_val a, mochi_val b) {
     default: return a.p == b.p;            /* array / object / function identity */
     }
 }
-static inline int mochi_val_loose_eq(mochi_val a, mochi_val b) {
+ static inline mochi_val mochi_cmc_promote(mochi_val a, mochi_val b) {
+    const char *x = mochi_val_str(a), *y = mochi_val_str(b);
+    int xn = !strcmp(x, "int") || !strcmp(x, "double");
+    int yn = !strcmp(y, "int") || !strcmp(y, "double");
+    int xo = !strncmp(x, "obj:", 4), yo = !strncmp(y, "obj:", 4);
+    if (!strcmp(x, "string") || !strcmp(y, "string")) return mochi_str("string");
+    if (!strcmp(x, "mochi_val") || !strcmp(y, "mochi_val")) return mochi_str("mochi_val");
+    if (xn && yn) return mochi_str((!strcmp(x, "double") || !strcmp(y, "double")) ? "double" : "int");
+    if (!strcmp(x, "null")) return mochi_str(y);
+    if (!strcmp(y, "null")) return mochi_str(x);
+    if (xo && yo && !strcmp(x, y)) return mochi_str(x);
+    if (!strcmp(x, "arr") || !strcmp(y, "arr")) return mochi_str("arr");
+    if (!strcmp(x, "void")) return mochi_str(y);
+    if (!strcmp(y, "void")) return mochi_str(x);
+    return mochi_str("unknown");
+ }
+ static inline int mochi_val_loose_eq(mochi_val a, mochi_val b) {
+
     int an = (a.t == 3 || a.t == 6), bn = (b.t == 3 || b.t == 6);
     if (an || bn) return an && bn;                     /* null/undefined: each other only */
     if (a.t == b.t) {
@@ -273,6 +761,72 @@ static inline void mochi_array_push(mochi_array *a, mochi_val v) {
     }
     a->items[a->len++] = v;
 }
+/* ---------- built-in object constructors ---------- */
+static mochi_val mochi_builtin_obj(const char *name) {
+    CmcModule *m = mochi_module_new();
+    mochi_module_set(m, "__name", mochi_str(name));
+    return mochi_obj_box(m);
+}
+static mochi_val mochi_new_map(void) { return mochi_builtin_obj("Map"); }
+static mochi_val mochi_new_set(mochi_val init) {
+    mochi_val o = mochi_builtin_obj("Set");
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_array *a = mochi_array_new();
+    mochi_array *src = mochi_arr_or_empty(init);
+    for (int i = 0; i < src->len; i++) {
+        int dup = 0;
+        for (int j = 0; j < a->len; j++)
+            if (a->items[j].t == src->items[i].t &&
+                mochi_val_num(a->items[j]) == mochi_val_num(src->items[i])) { dup = 1; break; }
+        if (!dup) mochi_array_push(a, src->items[i]);
+    }
+    mochi_module_set(m, "__items", mochi_arr_box(a));
+    return o;
+}
+static mochi_val mochi_new_arraybuffer(mochi_val nv) {
+    int n = (int)mochi_val_num(nv);
+    mochi_val o = mochi_builtin_obj("ArrayBuffer");
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_array *a = mochi_array_new();
+    if (n < 0) n = 0;
+    for (int i = 0; i < n; i++) mochi_array_push(a, mochi_num(0));
+    mochi_module_set(m, "__items", mochi_arr_box(a));
+    return o;
+}
+static mochi_val mochi_new_uint8(mochi_val buf) {
+    mochi_val o = mochi_builtin_obj("Uint8Array");
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_module_set(m, "__buf", buf);
+    return o;
+}
+static mochi_val mochi_new_proxy(mochi_val target, mochi_val handler) {
+    mochi_val o = mochi_builtin_obj("Proxy");
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_module_set(m, "__target", target);
+    mochi_module_set(m, "__handler", handler);
+    return o;
+}
+static mochi_val mochi_new_error(mochi_val msgv) {
+    mochi_val o = mochi_builtin_obj("Error");
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_module_set(m, "message", msgv);
+    return o;
+}
+static mochi_val mochi_new_fn_instance(mochi_val fn, int argc, mochi_val *argv) {
+    mochi_val o = mochi_builtin_obj("Object");
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_val proto = mochi_is_fn(fn) ? mochi_val_get(fn, "prototype") : mochi_undef();
+    if (mochi_is_module(proto)) mochi_module_set(m, "__proto", proto);
+    mochi_push_this(o);
+    mochi_call(fn, argc, argv);
+    mochi_pop_this();
+    return o;
+}
+static inline mochi_array *mochi_array_lit(mochi_val *v, int n) {
+    mochi_array *a = mochi_array_new();
+    for (int i = 0; i < n; i++) mochi_array_push(a, v[i]);
+    return a;
+}
 static inline mochi_val mochi_array_get(mochi_array *a, int i) {
     return (i >= 0 && i < a->len) ? a->items[i] : mochi_undef();
 }
@@ -281,6 +835,28 @@ static inline mochi_val mochi_array_pop(mochi_array *a) {
 }
 static inline void mochi_array_set(mochi_array *a, int i, mochi_val v) {
     if (i >= 0 && i < a->len) a->items[i] = v;
+}
+/* ---------- generator objects (yield values collected by the emitter) ---------- */
+typedef struct { mochi_array *vals; int idx; } CmcGenState;
+static mochi_val cmc_gen_next_shim(int argc, mochi_val *argv, void *env) {
+    CmcGenState *g = (CmcGenState *)env;
+    CmcModule *r = mochi_module_new();
+    (void)argc; (void)argv;
+    if (g && g->vals && g->idx < g->vals->len) {
+        mochi_module_set(r, "value", mochi_array_get(g->vals, g->idx++));
+        mochi_module_set(r, "done", mochi_bool(0));
+    } else {
+        mochi_module_set(r, "value", mochi_undef());
+        mochi_module_set(r, "done", mochi_bool(1));
+    }
+    return mochi_obj_box(r);
+}
+static mochi_val cmc_generator_box(mochi_array *vals) {
+    CmcGenState *g = (CmcGenState *)CMC_ALLOC(sizeof(CmcGenState));
+    CmcModule *m = mochi_module_new();
+    g->vals = vals; g->idx = 0;
+    mochi_module_set(m, "next", mochi_fn_box_n(cmc_gen_next_shim, g, "next"));
+    return mochi_obj_box(m);
 }
 static inline mochi_array *mochi_array_slice(mochi_array *a, int s, int e) {
     mochi_array *r = mochi_array_new();
@@ -413,13 +989,116 @@ static inline const char *mochi_array_join(mochi_array *a, const char *sep) {
 }
 /* Node-style inspect: `[ 10, 20, 30 ]` with 'single' quotes for strings. */
 static inline const char *mochi_array_json(mochi_array *a) {
-    static char buf[1024]; int off = 0;
-    off += snprintf(buf+off, sizeof buf - off, "[");
-    if (a) for (int i = 0; i < a->len && off < 900; i++) {
-        if (i) off += snprintf(buf+off, sizeof buf - off, ",");
-        off += snprintf(buf+off, sizeof buf - off, "%s", mochi_val_json(a->items[i]));
+    static char b[4][4096]; static int bi = 0; bi = (bi + 1) & 3;
+    char *buf = b[bi]; int off = 0;
+    off += snprintf(buf+off, 4096 - off, "[");
+    if (a) for (int i = 0; i < a->len && off < 4000; i++) {
+        if (i) off += snprintf(buf+off, 4096 - off, ",");
+        off += snprintf(buf+off, 4096 - off, "%s", mochi_val_json(a->items[i]));
     }
-    snprintf(buf+off, sizeof buf - off, "]");
+    snprintf(buf+off, 4096 - off, "]");
+    return buf;
+}
+static void mochi_json_ws(const char **pp) {
+    while (**pp == ' ' || **pp == '\t' || **pp == '\r' || **pp == '\n') (*pp)++;
+}
+static int mochi_json_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 0;
+}
+static const char *mochi_json_str(const char **pp) {
+    const char *p = *pp;
+    char *out = (char *)CMC_ALLOC(1024); size_t n = 0;
+    if (*p == '"') p++;
+    while (*p && *p != '"' && n < 1022) {
+        if (*p == '\\') {
+            p++;
+            switch (*p) {
+            case 'n': out[n++] = '\n'; p++; break;
+            case 'r': out[n++] = '\r'; p++; break;
+            case 't': out[n++] = '\t'; p++; break;
+            case 'b': out[n++] = '\b'; p++; break;
+            case 'f': out[n++] = '\f'; p++; break;
+            case 'u': {
+                int cp = 0; p++;
+                for (int i = 0; i < 4 && *p; i++) cp = cp * 16 + mochi_json_hex(*p++);
+                if (cp < 128) out[n++] = (char)cp;
+                else if (cp < 2048) { out[n++] = (char)(0xc0 | (cp >> 6)); out[n++] = (char)(0x80 | (cp & 63)); }
+                else { out[n++] = (char)(0xe0 | (cp >> 12)); out[n++] = (char)(0x80 | ((cp >> 6) & 63)); out[n++] = (char)(0x80 | (cp & 63)); }
+                break;
+            }
+            default: out[n++] = *p++; break;
+            }
+        } else out[n++] = *p++;
+    }
+    if (*p) p++;
+    *pp = p; out[n] = 0;
+    return out;
+}
+static mochi_val mochi_json_value(const char **pp) {
+    mochi_json_ws(pp);
+    const char *p = *pp;
+    if (*p == '"') return mochi_str(mochi_json_str(pp));
+    if (*p == '{') {
+        p++; mochi_json_ws(&p);
+        CmcModule *m = mochi_module_new();
+        if (*p == '}') { *pp = p + 1; return mochi_obj_box(m); }
+        while (*p) {
+            mochi_json_ws(&p);
+            const char *key = mochi_json_str(&p);
+            mochi_json_ws(&p);
+            if (*p == ':') p++;
+            mochi_module_set(m, key, mochi_json_value(&p));
+            mochi_json_ws(&p);
+            if (*p == ',') { p++; continue; }
+            if (*p == '}') { p++; break; }
+        }
+        *pp = p; return mochi_obj_box(m);
+    }
+    if (*p == '[') {
+        p++; mochi_json_ws(&p);
+        mochi_array *a = mochi_array_new();
+        if (*p == ']') { *pp = p + 1; return mochi_arr_box(a); }
+        while (*p) {
+            mochi_array_push(a, mochi_json_value(&p));
+            mochi_json_ws(&p);
+            if (*p == ',') { p++; continue; }
+            if (*p == ']') { p++; break; }
+        }
+        *pp = p; return mochi_arr_box(a);
+    }
+    if (!strncmp(p, "true", 4)) { *pp = p + 4; return mochi_bool(1); }
+    if (!strncmp(p, "false", 5)) { *pp = p + 5; return mochi_bool(0); }
+    if (!strncmp(p, "null", 4)) { *pp = p + 4; return mochi_null(); }
+    char *end = NULL; double v = strtod(p, &end);
+    *pp = end && end > p ? end : p + 1;
+    return mochi_num(v);
+}
+static CmcModule *mochi_json_parse(const char *src) {
+    const char *p = src ? src : "";
+    mochi_val v = mochi_json_value(&p);
+    if (v.t == 5 && v.p && ((CmcModule *)v.p)->magic == CMC_MODULE_MAGIC)
+        return (CmcModule *)v.p;
+    CmcModule *m = mochi_module_new();
+    mochi_module_set(m, "value", v);
+    return m;
+}
+static const char *mochi_json_stringify(CmcModule *m) {
+    static char b[4][4096]; static int bi = 0; bi = (bi + 1) & 3;
+    char *buf = b[bi]; int off = 0;
+    off += snprintf(buf, 4096, "{");
+    int first = 1;
+    for (MochiMapEntry *e = m && m->map ? m->map->head : NULL; e; e = e->next) {
+        if (!strcmp(e->key, "__name")) continue;
+        if (off >= 4000) break;
+        if (!first) off += snprintf(buf + off, 4096 - off, ",");
+        first = 0;
+        off += snprintf(buf + off, 4096 - off, "%s:", mochi_val_json(mochi_str(e->key)));
+        off += snprintf(buf + off, 4096 - off, "%s", mochi_val_json(e->val));
+    }
+    snprintf(buf + off, 4096 - off, "}");
     return buf;
 }
 static inline const char *mochi_array_inspect(mochi_array *a) {
@@ -469,6 +1148,19 @@ static inline mochi_array *mochi_array_concat(mochi_array *a, mochi_array *b);
 static inline int mochi_val_length(mochi_val v) {
     if (v.t == 4 && v.p) return ((mochi_array *)v.p)->len;
     if (v.t == 1 && v.s) return (int)strlen(v.s);
+    if (mochi_is_module(v)) {
+        CmcModule *m = (CmcModule *)v.p;
+        mochi_val nv = mochi_module_get(m, "__name");
+        const char *nm = nv.t == 1 ? nv.s : "";
+        if (!strcmp(nm, "Set") || !strcmp(nm, "ArrayBuffer")) {
+            mochi_val iv = mochi_module_get(m, "__items");
+            return iv.t == 4 && iv.p ? ((mochi_array *)iv.p)->len : 0;
+        }
+        if (!strcmp(nm, "Uint8Array")) {
+            mochi_val b = mochi_module_get(m, "__buf");
+            if (mochi_is_module(b)) return mochi_val_length(b);
+        }
+    }
     return 0;
 }
 static inline mochi_val mochi_dyn_slice(mochi_val v, int a, int b) {
@@ -523,9 +1215,11 @@ static inline mochi_val mochi_dyn_concat(mochi_val v, mochi_val other) {
     }
     return mochi_undef();
 }
-/* unbox a possibly-string mochi_val: "" when not a string */
+/* unbox a mochi_val for string-typed callback shims */
 static inline const char *mochi_str_or_empty(mochi_val v) {
-    return v.t == 1 && v.s ? v.s : "";
+    if (v.t == 1 && v.s) return v.s;
+    if (v.t == 3 || v.t == 6) return "";
+    return mochi_val_str_js(v);
 }
 static inline const char *mochi_tolower(const char *s) {
     size_t l = strlen(s); char *o = (char *)CMC_ALLOC(l + 1);
@@ -581,6 +1275,18 @@ static inline const char *mochi_replace(const char *s, const char *from, const c
     char *o = (char *)CMC_ALLOC(l - lf + lt + 1);
     memcpy(o, s, before); memcpy(o + before, to, lt);
     memcpy(o + before + lt, p + lf, l - before - lf + 1);
+    return o;
+}
+static inline const char *mochi_replace_first(const char *s, const char *from, const char *to) {
+    /* JS String.prototype.replace: only the FIRST match is replaced. */
+    const char *h = strstr(s, from);
+    if (!h) return s;
+    size_t lf = strlen(from), lt = strlen(to), l = strlen(s);
+    size_t before = (size_t)(h - s);
+    char *o = (char *)CMC_ALLOC(l + lt + 1);
+    memcpy(o, s, before);
+    memcpy(o + before, to, lt);
+    memcpy(o + before + lt, h + lf, l - before - lf + 1);
     return o;
 }
 static inline const char *mochi_replace_all(const char *s, const char *from, const char *to) {
@@ -692,6 +1398,304 @@ static inline double mochi_now_ms(void) {
     clock_gettime(CLOCK_REALTIME, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 #endif
+}
+
+/* ---------- dynamic string-method dispatch ----------
+ * `s[m](args)` names the method only at runtime, so the lookup itself must
+ * return a boxed callable (t=5) that the emitter invokes through mochi_call.
+ * One shim per method closes over the receiver (env) and reads the JS
+ * arguments from argv, so behaviours stay identical to the static path. */
+static mochi_val mochi_str_m_to_upper(int argc, mochi_val *argv, void *env) {
+    (void)argv; return mochi_str(mochi_toupper((const char *)env));
+}
+static mochi_val mochi_str_m_to_lower(int argc, mochi_val *argv, void *env) {
+    (void)argv; return mochi_str(mochi_tolower((const char *)env));
+}
+static mochi_val mochi_str_m_char_at(int argc, mochi_val *argv, void *env) {
+    int i = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    return mochi_str(mochi_char_at((const char *)env, i));
+}
+static mochi_val mochi_str_m_char_code_at(int argc, mochi_val *argv, void *env) {
+    int i = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    return mochi_num((double)mochi_char_code_at((const char *)env, i));
+}
+static mochi_val mochi_str_m_index_of(int argc, mochi_val *argv, void *env) {
+    const char *needle = argc > 0 ? mochi_val_str(argv[0]) : "";
+    return mochi_num((double)mochi_index_of((const char *)env, needle, 0));
+}
+static mochi_val mochi_str_m_last_index_of(int argc, mochi_val *argv, void *env) {
+    const char *needle = argc > 0 ? mochi_val_str(argv[0]) : "";
+    return mochi_num((double)mochi_str_last_index_of((const char *)env, needle));
+}
+static mochi_val mochi_str_m_includes(int argc, mochi_val *argv, void *env) {
+    const char *sub = argc > 0 ? mochi_val_str(argv[0]) : "";
+    return mochi_bool(mochi_includes((const char *)env, sub));
+}
+static mochi_val mochi_str_m_starts_with(int argc, mochi_val *argv, void *env) {
+    const char *pre = argc > 0 ? mochi_val_str(argv[0]) : "";
+    return mochi_bool(mochi_starts_with((const char *)env, pre));
+}
+static mochi_val mochi_str_m_ends_with(int argc, mochi_val *argv, void *env) {
+    const char *suf = argc > 0 ? mochi_val_str(argv[0]) : "";
+    return mochi_bool(mochi_ends_with((const char *)env, suf));
+}
+static mochi_val mochi_str_m_substring(int argc, mochi_val *argv, void *env) {
+    int a = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    int b = argc > 1 ? (int)mochi_val_num(argv[1]) : (int)strlen((const char *)env);
+    return mochi_str(mochi_substring((const char *)env, a, b));
+}
+static mochi_val mochi_str_m_substr(int argc, mochi_val *argv, void *env) {
+    int a = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    int l = argc > 1 ? (int)mochi_val_num(argv[1]) : -1;
+    return mochi_str(mochi_substr((const char *)env, a, l));
+}
+static mochi_val mochi_str_m_slice(int argc, mochi_val *argv, void *env) {
+    int a = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    int b = argc > 1 ? (int)mochi_val_num(argv[1]) : (int)strlen((const char *)env);
+    return mochi_str(mochi_slice((const char *)env, a, b));
+}
+static mochi_val mochi_str_m_at(int argc, mochi_val *argv, void *env) {
+    int i = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    return mochi_str(mochi_str_at((const char *)env, i));
+}
+static mochi_val mochi_str_m_concat(int argc, mochi_val *argv, void *env) {
+    const char *acc = (const char *)env;
+    for (int i = 0; i < argc; i++)
+        acc = mochi_str_concat2(acc, mochi_val_str(argv[i]));
+    return mochi_str(acc);
+}
+static mochi_val mochi_str_m_replace_all(int argc, mochi_val *argv, void *env) {
+    const char *from = argc > 0 ? mochi_val_str(argv[0]) : "";
+    const char *to = argc > 1 ? mochi_val_str(argv[1]) : "";
+    return mochi_str(mochi_replace_all((const char *)env, from, to));
+}
+static mochi_val mochi_str_m_replace(int argc, mochi_val *argv, void *env) {
+    const char *from = argc > 0 ? mochi_val_str(argv[0]) : "";
+    const char *to = argc > 1 ? mochi_val_str(argv[1]) : "";
+    return mochi_str(mochi_replace_first((const char *)env, from, to));
+}
+static mochi_val mochi_str_m_pad_start(int argc, mochi_val *argv, void *env) {
+    int len = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    const char *fill = argc > 1 ? mochi_val_str(argv[1]) : " ";
+    return mochi_str(mochi_pad_start((const char *)env, len, fill));
+}
+static mochi_val mochi_str_m_pad_end(int argc, mochi_val *argv, void *env) {
+    int len = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    const char *fill = argc > 1 ? mochi_val_str(argv[1]) : " ";
+    return mochi_str(mochi_pad_end((const char *)env, len, fill));
+}
+static mochi_val mochi_str_m_repeat(int argc, mochi_val *argv, void *env) {
+    int n = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
+    return mochi_str(mochi_repeat((const char *)env, n));
+}
+static mochi_val mochi_str_m_trim(int argc, mochi_val *argv, void *env) {
+    (void)argv; return mochi_str(mochi_trim((const char *)env));
+}
+static mochi_val mochi_str_m_trim_start(int argc, mochi_val *argv, void *env) {
+    (void)argv;
+    const char *s = (const char *)env;
+    while (*s == ' ' || *s == 10 || *s == 9 || *s == 13) s++;
+    return mochi_str(s);
+}
+static mochi_val mochi_str_m_trim_end(int argc, mochi_val *argv, void *env) {
+    (void)argv;
+    const char *t = mochi_map_strdup((const char *)env);
+    size_t l = strlen(t);
+    char *w = (char *)t;
+    while (l > 0 && (w[l-1] == ' ' || w[l-1] == 10 || w[l-1] == 9 || w[l-1] == 13)) w[--l] = 0;
+    return mochi_str(t);
+}
+static mochi_val mochi_str_m_split(int argc, mochi_val *argv, void *env) {
+    const char *sep = argc > 0 ? mochi_val_str(argv[0]) : " ";
+    return mochi_arr_box(mochi_split((const char *)env, sep));
+}
+static mochi_val mochi_str_m_to_string(int argc, mochi_val *argv, void *env) {
+    (void)argv; return mochi_str((const char *)env);
+}
+/* the receiver string is strdup'd per call so the env can never dangle */
+static mochi_val mochi_str_method(const char *s, const char *name) {
+    const char *self = mochi_map_strdup(s ? s : "");
+    mochi_fn_ptr fn = NULL;
+    if (!strcmp(name, "toUpperCase") || !strcmp(name, "toLocaleUpperCase")) fn = mochi_str_m_to_upper;
+    else if (!strcmp(name, "toLowerCase") || !strcmp(name, "toLocaleLowerCase")) fn = mochi_str_m_to_lower;
+    else if (!strcmp(name, "charAt")) fn = mochi_str_m_char_at;
+    else if (!strcmp(name, "charCodeAt")) fn = mochi_str_m_char_code_at;
+    else if (!strcmp(name, "indexOf")) fn = mochi_str_m_index_of;
+    else if (!strcmp(name, "lastIndexOf")) fn = mochi_str_m_last_index_of;
+    else if (!strcmp(name, "includes")) fn = mochi_str_m_includes;
+    else if (!strcmp(name, "startsWith")) fn = mochi_str_m_starts_with;
+    else if (!strcmp(name, "endsWith")) fn = mochi_str_m_ends_with;
+    else if (!strcmp(name, "substring")) fn = mochi_str_m_substring;
+    else if (!strcmp(name, "substr")) fn = mochi_str_m_substr;
+    else if (!strcmp(name, "slice")) fn = mochi_str_m_slice;
+    else if (!strcmp(name, "at")) fn = mochi_str_m_at;
+    else if (!strcmp(name, "concat")) fn = mochi_str_m_concat;
+    else if (!strcmp(name, "replaceAll")) fn = mochi_str_m_replace_all;
+    else if (!strcmp(name, "replace")) fn = mochi_str_m_replace;
+    else if (!strcmp(name, "padStart")) fn = mochi_str_m_pad_start;
+    else if (!strcmp(name, "padEnd")) fn = mochi_str_m_pad_end;
+    else if (!strcmp(name, "repeat")) fn = mochi_str_m_repeat;
+    else if (!strcmp(name, "trim")) fn = mochi_str_m_trim;
+    else if (!strcmp(name, "trimStart")) fn = mochi_str_m_trim_start;
+    else if (!strcmp(name, "trimEnd")) fn = mochi_str_m_trim_end;
+    else if (!strcmp(name, "split")) fn = mochi_str_m_split;
+    else if (!strcmp(name, "toString") || !strcmp(name, "valueOf")) fn = mochi_str_m_to_string;
+    if (!fn) {
+        fprintf(stderr, "TypeError: %s is not a function\n", name);
+        return mochi_undef();
+    }
+    return mochi_fn_box_n(fn, (void *)self, name);
+}
+/* ---------- small backtracking regex engine (ES subset) ----------
+ * Supports literals, ., \d \w \s, groups and + * ? quantifiers. */
+#define CMC_RE_MAX_GROUPS 10
+typedef struct { int start[CMC_RE_MAX_GROUPS]; int end[CMC_RE_MAX_GROUPS]; } CmcReCaps;
+static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int si,
+                            CmcReCaps *caps, int ngroups);
+static int cmc_re_find_close(const char *p, int pi, int len) {
+    int depth = 0;
+    for (int i = pi; i < len; i++) {
+        if (p[i] == '(') depth++;
+        else if (p[i] == ')') { if (--depth == 0) return i; }
+    }
+    return -1;
+}
+static int cmc_re_group_index(const char *p, int pi) {
+    int g = 0;
+    for (int i = 0; i < pi; i++) if (p[i] == '(') g++;
+    return g + 1;
+}
+static int cmc_re_class_match(char c, char k) {
+    if (k == 'd') return c >= '0' && c <= '9';
+    if (k == 'w') return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                         (c >= 'A' && c <= 'Z') || c == '_';
+    if (k == 's') return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    return c == k;
+}
+static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int plen,
+                             int si, CmcReCaps *caps, int ngroups, int *next) {
+    (void)ngroups;
+    *next = pi + 1;
+    if (p[pi] == '(') {
+        int close = cmc_re_find_close(p, pi, plen);
+        if (close < 0) return -1;
+        int g = cmc_re_group_index(p, pi);
+        int os = caps->start[g], oe = caps->end[g];
+        caps->start[g] = si;
+        int e = cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
+        if (e >= 0) { caps->end[g] = e; *next = close + 1; return e; }
+        caps->start[g] = os; caps->end[g] = oe;
+        return -1;
+    }
+    if (si >= slen) return -1;
+    if (p[pi] == '\\' && pi + 1 < plen) {
+        *next = pi + 2;
+        return cmc_re_class_match(s[si], p[pi + 1]) ? si + 1 : -1;
+    }
+    if (p[pi] == '.') { *next = pi + 1; return si + 1; }
+    *next = pi + 1;
+    return s[si] == p[pi] ? si + 1 : -1;
+}
+static int cmc_re_reps(const char *s, int slen, const char *p, int pi, int plen, int si,
+                       CmcReCaps *caps, int ngroups, int atom_end, int left, int need) {
+    if (left == 0) {
+        if (need > 0) return -1;
+        return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups);
+    }
+    int nx = pi;
+    CmcReCaps save = *caps;
+    int e = cmc_re_atom_match(s, slen, p, pi, plen, si, caps, ngroups, &nx);
+    if (e >= 0 && e != si) {
+        int r = cmc_re_reps(s, slen, p, pi, plen, e, caps, ngroups,
+                           atom_end, left - 1, need - 1);
+        if (r >= 0) return r;
+    }
+    *caps = save;
+    if (need <= 0) return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups);
+    return -1;
+}
+static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int si,
+                            CmcReCaps *caps, int ngroups) {
+    int plen = (int)strlen(p);
+    if (pi >= plen) return si;
+    if (p[pi] == ')') return si;
+    int atom_end;
+    if (p[pi] == '(') {
+        int close = cmc_re_find_close(p, pi, plen);
+        if (close < 0) return -1;
+        atom_end = close + 1;
+    } else if (p[pi] == '\\' && pi + 1 < plen) atom_end = pi + 2;
+    else atom_end = pi + 1;
+    char q = 0;
+    if (atom_end < plen && (p[atom_end] == '+' || p[atom_end] == '*' || p[atom_end] == '?'))
+        q = p[atom_end++];
+    int need = q == '+' ? 1 : 0;
+    int left = q == '?' ? 1 : slen - si;
+    if (!q) { need = 1; left = 1; }
+    if (left > slen - si) left = slen - si;
+    if (left < need) return -1;
+    return cmc_re_reps(s, slen, p, pi, plen, si, caps, ngroups, atom_end, left, need);
+}
+static int cmc_re_first(const char *s, const char *pat, int from, int *ms, int *me,
+                        CmcReCaps *caps, int *ngroups) {
+    int slen = (int)strlen(s), plen = (int)strlen(pat);
+    *ngroups = 0;
+    for (int i = 0; i < plen; i++) if (pat[i] == '(') (*ngroups)++;
+    if (*ngroups > CMC_RE_MAX_GROUPS) *ngroups = CMC_RE_MAX_GROUPS;
+    for (int st = from; st <= slen; st++) {
+        for (int g = 0; g < CMC_RE_MAX_GROUPS; g++) { caps->start[g] = -1; caps->end[g] = -1; }
+        int en = cmc_re_seq_match(s, slen, pat, 0, st, caps, *ngroups);
+        if (en >= 0) { *ms = st; *me = en; return 1; }
+    }
+    return 0;
+}
+static mochi_array *mochi_regex_match(const char *s, const char *pat) {
+    mochi_array *a = mochi_array_new();
+    int ms, me, ng; CmcReCaps caps;
+    if (!cmc_re_first(s, pat, 0, &ms, &me, &caps, &ng)) return a;
+    mochi_array_push(a, mochi_str(mochi_substr(s, ms, me - ms)));
+    for (int g = 1; g <= ng; g++)
+        mochi_array_push(a, caps.start[g] >= 0
+            ? mochi_str(mochi_substr(s, caps.start[g], caps.end[g] - caps.start[g]))
+            : mochi_undef());
+    return a;
+}
+static const char *mochi_regex_replace(const char *s, const char *pat, const char *rep) {
+    int slen = (int)strlen(s);
+    size_t cap = (size_t)slen + strlen(rep) * 8 + 128;
+    char *out = (char *)CMC_ALLOC(cap);
+    size_t o = 0; out[0] = 0;
+    int pos = 0;
+    while (pos <= slen) {
+        int ms, me, ng; CmcReCaps caps;
+        if (!cmc_re_first(s, pat, pos, &ms, &me, &caps, &ng)) {
+            size_t n = (size_t)(slen - pos);
+            if (o + n + 1 >= cap) n = cap - o - 1;
+            memcpy(out + o, s + pos, n); o += n; break;
+        }
+        size_t n = (size_t)(ms - pos);
+        if (o + n + 1 >= cap) n = cap - o - 1;
+        memcpy(out + o, s + pos, n); o += n;
+        for (const char *r = rep; *r && o + 2 < cap; r++) {
+            if (*r == '$' && r[1] >= '1' && r[1] <= '9') {
+                int g = r[1] - '0'; r++;
+                if (g <= ng && caps.start[g] >= 0) {
+                    const char *v = mochi_substr(s, caps.start[g], caps.end[g] - caps.start[g]);
+                    size_t vn = strlen(v);
+                    if (o + vn + 1 >= cap) vn = cap - o - 1;
+                    memcpy(out + o, v, vn); o += vn;
+                }
+            } else out[o++] = *r;
+        }
+        out[o] = 0;
+        if (me == ms) {
+            if (o + 1 < cap && ms < slen) out[o++] = s[ms];
+            out[o] = 0;
+            pos = ms + 1;
+        } else pos = me;
+    }
+    out[o] = 0;
+    return out;
 }
 
 #endif /* CMOCHICODE_RT_H */

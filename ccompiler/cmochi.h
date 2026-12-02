@@ -79,6 +79,8 @@ typedef enum {
     TK_ANDEQ, TK_OREQ, TK_XOREQ, TK_SHLEQ, TK_SHREQ, TK_SHRUEQ,
     TK_PLUSPLUS, TK_MINUSMINUS,
     TK_TEMPLATE,
+    /* ES module / async syntax. Appended to keep existing token values stable. */
+    TK_ASYNC, TK_AWAIT, TK_IMPORT, TK_EXPORT, TK_FROM, TK_AS,
     TK_COUNT
 } CmcTokKind;
 
@@ -96,6 +98,8 @@ typedef struct {
     size_t      pos;
     int         line, col;
     CmcArena   *arena;
+    CmcTokKind  prev_kind;   /* previous emitted token (regex context) */
+    int         regex_ok;    /* set when '/' may start a regex literal */
 } CmcLexer;
 
 void cmc_lex_init(CmcLexer *lx, const char *src, size_t len, CmcArena *arena);
@@ -113,7 +117,8 @@ typedef enum {
     N_VAR, N_FUNC, N_IF, N_WHILE, N_DOWHILE, N_FOR, N_FOROF, N_RETURN,
     N_BREAK, N_CONTINUE, N_BLOCK, N_SWITCH, N_EXPRSTMT, N_THROW, N_TRY,
     N_FORIN,
-    N_DESTRUCT_OBJ, N_DESTRUCT_ARR, N_THIS, N_CLASS,
+    N_DESTRUCT_OBJ, N_DESTRUCT_ARR, N_THIS, N_CLASS, N_YIELD,
+    N_IMPORT, N_EXPORT,
 } CmcNodeKind;
 
 typedef struct CmcNode CmcNode;
@@ -126,6 +131,7 @@ struct CmcNode {
     double      num;
     int64_t     bigint;
     const char *str;         /* NUL-terminated arena copy (strings/idents) */
+    size_t      str_len;     /* decoded string length, may include NUL bytes */
     int         boolval;
     /* identifiers / binding */
     const char *name;
@@ -152,7 +158,7 @@ struct CmcNode {
     CmcNode   **params;
     int         nparams;
     CmcNode    *body;        /* expression or block */
-    int         is_async, is_expr_body;
+    int         is_async, is_expr_body, is_generator;
     int         is_rest;       /* rest param (...args) -> collects remaining args */
     int         is_new;        /* `new Ctor(...)` call */
     int         is_spread;     /* call arg = `...expr` (spread of an array value) */
@@ -178,6 +184,9 @@ struct CmcProp {
     CmcNode    *value;
     int         computed;
     int         spread;   /* 1 = spread `...src` — value is the spread source */
+    int         is_static;
+    int         is_getter;
+    int         is_setter;
 };
 
 /* ------------------------------------------------------------------ */
@@ -190,12 +199,15 @@ typedef enum {
 
 const char *cmc_type_name(CmcType t);          /* C type spelling        */
 int         cmc_is_numeric(CmcType t);
+int         cmc_is_boxed(CmcType t);           /* 1 = value is a mochi_val (heterogeneous / computed) */
 int         cmc_ffi_parse_sig(const char *sig, CmcType *ret, CmcType *args,
                               int maxargs, int *nargs);
 int         cmc_ffi_parse_type(const char *type, CmcType *out);
 
 /* Shape registry: object literals -> concrete C structs. */
 const char *cmc_register_shape(CmcArena *arena, CmcNode *obj);
+void cmc_shape_copy_fields(const char *dst, const char *src);
+const char *cmc_field_ident(const char *key);
 const char *cmc_struct_field_type(const char *struct_name, const char *field);
 const char *cmc_struct_field_type_n(const char *struct_name, int idx);
 CmcType   cmc_struct_field_kind(const char *struct_name, const char *field);
@@ -233,6 +245,8 @@ typedef struct {
     int    is_lvalue;
 } CmcIR;
 
+typedef struct { const char *spec, *id; } CmcAlias;
+
 /* Compilation context. */
 typedef struct {
     CmcArena *arena;
@@ -240,6 +254,13 @@ typedef struct {
     int       opt_o2;
     int       err_count;
     char      errbuf[512];
+    const char *module_dir;      /* optional node_modules/mochi_modules root */
+    const char *manifest;        /* optional manifest.json / package.json */
+    const char *module_name;     /* canonical id when emitting a module init */
+    CmcAlias  aliases[128];      /* specifier -> canonical module id */
+    int       naliases;
+    int       allow_undefined;   /* emit unresolved names as undefined values */
+    int       aot_hints;         /* emit MOCHI_HOT + hot-loop annotations */
 } CmcCtx;
 
 /* ------------------- IR: symbol table + analysis ------------------- */
@@ -251,6 +272,7 @@ typedef struct CmcSym {
     const char *name;      /* JS identifier            */
     const char *cname;     /* C identifier (sanitized) */
     CmcType     type;
+    CmcType     storage_type; /* actual C storage type for file-scope globals */
     CmcType     elem_type; /* for CT_ARR: static type of the elements */
     CmcSymKind  kind;
     int         escapes;   /* heap-allocated, may outlive scope */
@@ -297,6 +319,12 @@ int       cmc_var_escapes(CmcNode *fn, const char *name);
 
 /* Frontend: lex + parse -> program node. */
 CmcNode *cmc_parse(CmcCtx *ctx, const char *src, size_t len);
+
+/* Module resolution: node_modules / mochi_modules / manifest.json aware.
+ * Returns an arena-owned resolved path when one exists, otherwise the
+ * original specifier. */
+const char *cmc_resolve_module(CmcCtx *ctx, const char *spec);
+const char *cmc_canon_module(CmcCtx *ctx, const char *spec);
 
 /* Stage 4: lower + emit -> C source string (arena-owned). */
 char *cmc_emit(CmcCtx *ctx, CmcNode *program);

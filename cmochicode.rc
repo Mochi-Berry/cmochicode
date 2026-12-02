@@ -26,5 +26,4 @@ BEGIN
   END
 END
 
-/* the C99 mascot as the Windows exe icon */
-IDI_ICON1 ICON "cmochicode.ico"
+IDI_ICON1 ICON "mochiberryc.ico"

@@ -14,6 +14,7 @@ typedef struct {
     const char *cs_name[64];
     const char *cs_val[64];
     int       cs_n;
+    int       in_generator;
 } Parser;
 
 static CmcNode *new_node(Parser *p, CmcNodeKind k) {
@@ -29,6 +30,38 @@ static int accept(Parser *p, CmcTokKind k) { if (check(p, k)) { next(p); return 
 static void expect(Parser *p, CmcTokKind k) {
     if (!accept(p, k)) {
         fprintf(stderr, "cmochi:%d:%d: expected token %d, got %d\n", p->cur.line, p->cur.col, k, p->cur.kind);
+        p->err = 1;
+    }
+}
+
+static int is_word(Parser *p, const char *w) {
+    size_t n = strlen(w);
+    return p->cur.kind == TK_IDENT && p->cur.text.len == n &&
+           strncmp(p->cur.text.ptr, w, n) == 0;
+}
+static int accept_word(Parser *p, const char *w) {
+    if (!is_word(p, w)) return 0;
+    next(p);
+    return 1;
+}
+static int peek_word(Parser *p, const char *w) {
+    CmcLexer save = p->lx;
+    CmcToken t = cmc_lex_next(&p->lx);
+    size_t n = strlen(w);
+    int ok = t.kind == TK_IDENT && t.text.len == n && strncmp(t.text.ptr, w, n) == 0;
+    p->lx = save;
+    return ok;
+}
+static int peek_word_ident(Parser *p) {
+    CmcLexer save = p->lx;
+    CmcToken t = cmc_lex_next(&p->lx);
+    int ok = t.kind == TK_IDENT;
+    p->lx = save;
+    return ok;
+}
+static void expect_word(Parser *p, const char *w) {
+    if (!accept_word(p, w)) {
+        fprintf(stderr, "cmochi:%d:%d: expected '%s', got %d\n", p->cur.line, p->cur.col, w, p->cur.kind);
         p->err = 1;
     }
 }
@@ -75,10 +108,15 @@ static const char *p_fold_str(Parser *p, CmcNode *n) {
 
 /* ------- expression forward decls ------- */
 static CmcNode *parse_expr(Parser *p, int min_prec);
+static CmcNode *parse_postfix(Parser *p, CmcNode *base);
 static CmcNode *parse_stmt(Parser *p);
 static CmcNode *parse_template(Parser *p, const char *raw, size_t len);
 static CmcNode *parse_block(Parser *p);
 static CmcNode *parse_binding_target(Parser *p);
+static CmcNode *parse_function_decl(Parser *p, int is_async, int is_generator);
+static CmcNode *parse_import_stmt(Parser *p);
+static CmcNode *parse_export_stmt(Parser *p);
+static CmcNode *maybe_arrow_from_ident(Parser *p, CmcNode *id);
 
 static int prec_of(CmcTokKind k) {
     switch (k) {
@@ -181,6 +219,7 @@ static CmcNode *parse_primary(Parser *p) {
         case TK_STR: {
             CmcNode *n = new_node(p, N_STR);
             n->str = p->cur.text.ptr;
+            n->str_len = p->cur.text.len;
             next(p);
             return n;
         }
@@ -203,10 +242,19 @@ static CmcNode *parse_primary(Parser *p) {
             n->name = ident_name(p);
             return n;
         }
+        case TK_IMPORT: {
+            /* dynamic import('x') shares the require() emit path */
+            next(p);
+            CmcNode *n = new_node(p, N_IDENT);
+            n->name = "import";
+            return parse_postfix(p, n);
+        }
         case TK_FUNCTION: {
             next(p);
+            int gen = accept(p, TK_STAR);
             CmcNode *n = new_node(p, N_ARROW);
             n->is_async = 0;
+            n->is_generator = gen;
             if (check(p, TK_IDENT)) n->fname = ident_name(p);
             expect(p, TK_LPAREN);
             int cap = 4, cnt = 0;
@@ -224,7 +272,10 @@ static CmcNode *parse_primary(Parser *p) {
             expect(p, TK_RPAREN);
             n->params = params; n->nparams = cnt;
             n->is_expr_body = !check(p, TK_LBRACE);
+            int save_gen = p->in_generator;
+            p->in_generator = gen;
             n->body = n->is_expr_body ? parse_expr(p, 2) : parse_block(p);
+            p->in_generator = save_gen;
             return n;
         }
         case TK_LPAREN: {
@@ -379,8 +430,19 @@ static CmcNode *parse_postfix(Parser *p, CmcNode *base) {
             m->obj = base;
             m->computed = 0;
             m->optional = optional;
-            if (check(p, TK_IDENT)) m->prop = new_node(p, N_IDENT), m->prop->name = ident_name(p);
-            else m->prop = new_node(p, N_IDENT), m->prop->name = "";
+            if (optional && check(p, TK_LBRACKET)) {
+                next(p);
+                m->computed = 1;
+                m->prop = parse_expr(p, 2);
+                expect(p, TK_RBRACKET);
+            } else {
+                m->prop = new_node(p, N_IDENT);
+                if (check(p, TK_IDENT)) m->prop->name = ident_name(p);
+                else if (p->cur.kind != TK_EOF && p->cur.text.ptr && p->cur.text.len) {
+                    m->prop->name = cmc_arena_strndup(p->arena, p->cur.text.ptr, p->cur.text.len);
+                    next(p);
+                } else m->prop->name = "";
+            }
             base = m;
         } else if (check(p, TK_LBRACKET)) {
             next(p);
@@ -436,13 +498,34 @@ static CmcNode *parse_postfix(Parser *p, CmcNode *base) {
 
 static CmcNode *parse_prefix(Parser *p) {
     CmcTokKind k = p->cur.kind;
+    if (p->in_generator && is_word(p, "yield")) {
+        next(p);
+        CmcNode *y = new_node(p, N_YIELD);
+        if (!check(p, TK_SEMI) && !check(p, TK_RBRACE) && !check(p, TK_RPAREN) && !check(p, TK_COMMA))
+            y->lhs = parse_expr(p, 2);
+        return y;
+    }
     if (k == TK_NOT || k == TK_TILDE || k == TK_MINUS || k == TK_PLUS ||
-        k == TK_TYPEOF || k == TK_DELETE || k == TK_VOID) {
+        k == TK_TYPEOF || k == TK_DELETE || k == TK_VOID || k == TK_AWAIT) {
         next(p);
         CmcNode *u = new_node(p, N_UNARY);
         u->op = k;
         u->lhs = parse_expr(p, 15);
         return u;
+    }
+    if (k == TK_ASYNC) {
+        next(p);
+        CmcNode *fn = NULL;
+        if (check(p, TK_FUNCTION) || check(p, TK_LPAREN)) {
+            fn = parse_primary(p);
+        } else if (check(p, TK_IDENT)) {
+            fn = maybe_arrow_from_ident(p, parse_primary(p));
+        }
+        if (fn && (fn->kind == N_ARROW || fn->kind == N_FUNC)) {
+            fn->is_async = 1;
+            return parse_postfix(p, fn);
+        }
+        CmcNode *id = new_node(p, N_IDENT); id->name = "async"; return id;
     }
     if (k == TK_PLUSPLUS || k == TK_MINUSMINUS) {
         next(p);
@@ -518,6 +601,24 @@ static CmcNode *sub_parse_expr(Parser *p, const char *src, size_t len) {
     return e;
 }
 
+static char *template_decode(CmcArena *a, const char *s, size_t n) {
+    char *out = (char *)cmc_arena_alloc(a, n + 1);
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\\' && i + 1 < n) {
+            i++;
+            switch (s[i]) {
+                case 'n': out[w++] = '\n'; break;
+                case 'r': out[w++] = '\r'; break;
+                case 't': out[w++] = '\t'; break;
+                default: out[w++] = s[i]; break;
+            }
+        } else out[w++] = s[i];
+    }
+    out[w] = 0;
+    return out;
+}
+
 /* Parse a template literal body: literal parts + ${expr} interleaved. */
 static CmcNode *parse_template(Parser *p, const char *raw, size_t len) {
     CmcNode *n = new_node(p, N_TEMPLATE);
@@ -526,9 +627,10 @@ static CmcNode *parse_template(Parser *p, const char *raw, size_t len) {
     CmcNode **exprs = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * ecap);
     size_t i = 0, lit = 0;
     while (i < len) {
+        if (raw[i] == '\\' && i + 1 < len) { i += 2; continue; }
         if (raw[i] == '$' && i + 1 < len && raw[i + 1] == '{') {
             CmcNode *q = new_node(p, N_STR);
-            q->str = cmc_arena_strndup(p->arena, raw + lit, i - lit);
+            q->str = template_decode(p->arena, raw + lit, i - lit);
             if (qn == qcap) { qcap *= 2; CmcNode **nq = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap); memcpy(nq, quasis, qn * sizeof(CmcNode *)); quasis = nq; }
             quasis[qn++] = q;
             size_t j = i + 2; int depth = 1;
@@ -543,7 +645,7 @@ static CmcNode *parse_template(Parser *p, const char *raw, size_t len) {
         } else i++;
     }
     CmcNode *q = new_node(p, N_STR);
-    q->str = cmc_arena_strndup(p->arena, raw + lit, len - lit);
+    q->str = template_decode(p->arena, raw + lit, len - lit);
     if (qn == qcap) { qcap *= 2; CmcNode **nq = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap); memcpy(nq, quasis, qn * sizeof(CmcNode *)); quasis = nq; }
     quasis[qn++] = q;
     n->quasis = quasis; n->nquasis = qn;
@@ -563,7 +665,12 @@ static CmcNode *parse_binding_target(Parser *p) {
         CmcNode **elems = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
         while (!check(p, TK_RBRACKET)) {
             if (check(p, TK_DOTDOTDOT)) { next(p); }
-            if (check(p, TK_COMMA)) { next(p); continue; }
+            if (check(p, TK_COMMA)) {
+                next(p);
+                if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, elems, cnt * sizeof(CmcNode *)); elems = np; }
+                elems[cnt++] = NULL;
+                continue;
+            }
             CmcNode *el = parse_binding_target(p);
             if (accept(p, TK_EQ)) { CmcNode *def = new_node(p, N_ASSIGN); def->lhs = el; def->rhs = parse_expr(p, 2); el = def; }
             if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, elems, cnt * sizeof(CmcNode *)); elems = np; }
@@ -623,6 +730,8 @@ static CmcNode *parse_var_decl(Parser *p, CmcNodeKind kind) {
         if (id && id->kind == N_IDENT && init) {
             const char *sv = p_fold_str(p, init);
             if (sv) p_cstr_set(p, id->name, sv);
+            if ((init->kind == N_ARROW || init->kind == N_FUNC) && !init->fname)
+                init->fname = id->name;
         }
         if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, decls, cnt * sizeof(CmcNode *)); decls = np; }
         decls[cnt++] = d;
@@ -680,11 +789,136 @@ static CmcNode *parse_for(Parser *p) {
     if (accept(p, TK_SEMI)) {
         if (!check(p, TK_SEMI)) n->test = parse_expr(p, 2);
         expect(p, TK_SEMI);
-        if (!check(p, TK_RPAREN)) n->update = parse_expr(p, 2);
+        if (!check(p, TK_RPAREN)) n->update = parse_expr(p, 1);
     }
     expect(p, TK_RPAREN);
     n->stmt = parse_stmt(p);
     return n;
+}
+
+static CmcNode *parse_function_decl(Parser *p, int is_async, int is_generator) {
+    next(p); /* function */
+    int gen_mark = accept(p, TK_STAR);
+    CmcNode *n = new_node(p, N_FUNC);
+    n->is_async = is_async;
+    n->is_generator = is_generator || gen_mark;
+    const char *jsname = ident_name(p);
+    n->name = jsname;
+    n->fname = !strcmp(jsname, "main") ? "cmc_js_main" : jsname;
+    expect(p, TK_LPAREN);
+    int cap = 4, cnt = 0;
+    CmcNode **params = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+    while (!check(p, TK_RPAREN)) {
+        int rest = 0;
+        if (check(p, TK_DOTDOTDOT)) { next(p); rest = 1; }
+        CmcNode *param = parse_binding_target(p);
+        if (rest) param->is_rest = 1;
+        if (accept(p, TK_EQ)) { CmcNode *def = new_node(p, N_ASSIGN); def->lhs = param; def->rhs = parse_expr(p, 2); param = def; }
+        if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, params, cnt * sizeof(CmcNode *)); params = np; }
+        params[cnt++] = param;
+        if (!accept(p, TK_COMMA)) break;
+    }
+    expect(p, TK_RPAREN);
+    n->params = params; n->nparams = cnt;
+    int save_gen = p->in_generator;
+    p->in_generator = n->is_generator;
+    n->body = parse_block(p);
+    p->in_generator = save_gen;
+    return n;
+}
+
+static const char *parse_module_spec(Parser *p) {
+    if (!check(p, TK_STR)) { expect(p, TK_STR); return ""; }
+    const char *s = cmc_arena_strndup(p->arena, p->cur.text.ptr, p->cur.text.len);
+    next(p);
+    return s;
+}
+
+static CmcNode *parse_import_stmt(Parser *p) {
+    next(p); /* import */
+    CmcNode *n = new_node(p, N_IMPORT);
+    if (check(p, TK_LPAREN)) { /* dynamic import(): expression, not a declaration */
+        CmcNode *id = new_node(p, N_IDENT); id->name = "import";
+        CmcNode *e = parse_postfix(p, id);
+        accept(p, TK_SEMI);
+        CmcNode *st = new_node(p, N_EXPRSTMT); st->lhs = e; return st;
+    }
+    if (check(p, TK_STR)) { n->str = parse_module_spec(p); accept(p, TK_SEMI); return n; }
+    if (check(p, TK_STAR)) {
+        next(p); expect_word(p, "as"); n->name = ident_name(p); n->computed = 1;
+        expect_word(p, "from"); n->str = parse_module_spec(p); accept(p, TK_SEMI); return n;
+    }
+    if (check(p, TK_IDENT)) { n->name = ident_name(p); expect_word(p, "from"); n->str = parse_module_spec(p); accept(p, TK_SEMI); return n; }
+    if (check(p, TK_LBRACE)) {
+        next(p);
+        int cap = 4, cnt = 0;
+        CmcNode **keys = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+        CmcNode **vals = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+        while (!check(p, TK_RBRACE) && !check(p, TK_EOF)) {
+            const char *imported = ident_name(p);
+            const char *local = imported;
+            if (accept_word(p, "as")) local = ident_name(p);
+            if (cnt == cap) {
+                cap *= 2;
+                CmcNode **nk = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+                CmcNode **nv = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+                memcpy(nk, keys, cnt * sizeof(CmcNode *)); memcpy(nv, vals, cnt * sizeof(CmcNode *));
+                keys = nk; vals = nv;
+            }
+            keys[cnt] = new_node(p, N_STR); keys[cnt]->str = imported;
+            vals[cnt] = new_node(p, N_IDENT); vals[cnt]->name = local;
+            cnt++;
+            if (!accept(p, TK_COMMA)) break;
+        }
+        expect(p, TK_RBRACE);
+        expect_word(p, "from");
+        n->dpat_keys = keys; n->dpat_vals = vals; n->ndpat = cnt;
+        n->str = parse_module_spec(p); accept(p, TK_SEMI); return n;
+    }
+    expect(p, TK_IDENT);
+    return n;
+}
+
+static CmcNode *parse_export_stmt(Parser *p) {
+    next(p); /* export */
+    if (check(p, TK_DEFAULT)) {
+        next(p);
+        CmcNode *n = new_node(p, N_EXPORT);
+        n->lhs = parse_expr(p, 2);
+        accept(p, TK_SEMI);
+        return n;
+    }
+    if (check(p, TK_VAR) || check(p, TK_LET) || check(p, TK_CONST)) {
+        CmcNode *n = new_node(p, N_EXPORT);
+        n->stmt = parse_var_decl(p, p->cur.kind);
+        accept(p, TK_SEMI);
+        return n;
+    }
+    if (check(p, TK_FUNCTION)) {
+        CmcNode *fn = parse_function_decl(p, 0, 0);
+        CmcNode *ex = new_node(p, N_EXPORT);
+        ex->stmt = fn;
+        return ex;
+    }
+    if (check(p, TK_ASYNC)) {
+        next(p);
+        if (check(p, TK_FUNCTION)) {
+            CmcNode *fn = parse_function_decl(p, 1, 0);
+            CmcNode *ex = new_node(p, N_EXPORT);
+            ex->stmt = fn;
+            return ex;
+        }
+        CmcNode *n = new_node(p, N_EXPORT);
+        n->stmt = parse_stmt(p);
+        return n;
+    }
+    if (check(p, TK_LBRACE)) {
+        next(p);
+        while (!check(p, TK_RBRACE) && !check(p, TK_EOF)) next(p);
+        expect(p, TK_RBRACE); accept(p, TK_SEMI);
+        CmcNode *n = new_node(p, N_EXPORT); return n;
+    }
+    return parse_stmt(p);
 }
 
 static CmcNode *parse_stmt(Parser *p) {
@@ -695,28 +929,15 @@ static CmcNode *parse_stmt(Parser *p) {
             accept(p, TK_SEMI);
             return n;
         }
-        case TK_FUNCTION: {
+        case TK_FUNCTION: return parse_function_decl(p, 0, 0);
+        case TK_ASYNC: {
             next(p);
-            CmcNode *n = new_node(p, N_FUNC);
-            n->fname = ident_name(p);
-            expect(p, TK_LPAREN);
-            int cap = 4, cnt = 0;
-            CmcNode **params = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
-            while (!check(p, TK_RPAREN)) {
-                int rest = 0;
-                if (check(p, TK_DOTDOTDOT)) { next(p); rest = 1; }
-                CmcNode *param = parse_binding_target(p);
-                if (rest) param->is_rest = 1;
-                if (accept(p, TK_EQ)) { CmcNode *def = new_node(p, N_ASSIGN); def->lhs = param; def->rhs = parse_expr(p, 2); param = def; }
-                if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, params, cnt * sizeof(CmcNode *)); params = np; }
-                params[cnt++] = param;
-                if (!accept(p, TK_COMMA)) break;
-            }
-            expect(p, TK_RPAREN);
-            n->params = params; n->nparams = cnt;
-            n->body = parse_block(p);
-            return n;
+            if (check(p, TK_FUNCTION)) return parse_function_decl(p, 1, 0);
+            CmcNode *e = parse_expr(p, 1); accept(p, TK_SEMI);
+            CmcNode *n = new_node(p, N_EXPRSTMT); n->lhs = e; return n;
         }
+        case TK_IMPORT: return parse_import_stmt(p);
+        case TK_EXPORT: return parse_export_stmt(p);
         case TK_CLASS: {
             /* class Name [extends Base] { ctor/methods } -> N_CLASS with CmcProp[] */
             next(p);
@@ -728,6 +949,10 @@ static CmcNode *parse_stmt(Parser *p) {
             expect(p, TK_LBRACE);
             while (!check(p, TK_RBRACE) && !check(p, TK_EOF)) {
                 if (check(p, TK_SEMI) || check(p, TK_DOTDOTDOT)) { next(p); continue; }
+                int is_static = 0, is_getter = 0, is_setter = 0;
+                if (is_word(p, "static") && peek_word_ident(p)) { next(p); is_static = 1; }
+                if (is_word(p, "get") && peek_word_ident(p)) { next(p); is_getter = 1; }
+                else if (is_word(p, "set") && peek_word_ident(p)) { next(p); is_setter = 1; }
                 const char *mname = ident_name(p);
                 CmcNode *fn = new_node(p, N_ARROW);
                 fn->is_expr_body = 0;
@@ -750,6 +975,9 @@ static CmcNode *parse_stmt(Parser *p) {
                 props[cnt].value = fn;
                 props[cnt].spread = 0;
                 props[cnt].computed = 0;
+                props[cnt].is_static = is_static;
+                props[cnt].is_getter = is_getter;
+                props[cnt].is_setter = is_setter;
                 cnt++;
                 if (!accept(p, TK_SEMI)) ;
             }

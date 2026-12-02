@@ -10,9 +10,9 @@ GC/arena allocator when built with `-DCMC_WITH_MOCHIBERRY`.
 
 ![cmochicode C99 mascot](docs/c99-mascot.png)
 
-*The C99 mascot — `cmochicode.ico` is embedded into `cmochi.exe` at build time
-(`make cmochi` → `windres -i cmochicode.rc`), so the compiler binary carries
-the mascot as its Windows icon.*
+*The MochiBerry C mascot — `mochiberryc.ico` is embedded into `cmochi.exe` at
+build time (`make cmochi` → `windres -i cmochicode.rc`), so the compiler binary
+carries the mascot as its Windows icon.*
 
 </div>
 
@@ -61,9 +61,8 @@ gcc -std=c99 -O2 -s -I runtime out.c -o out -lm   # native binary
 
 `make check` transpiles + compiles all `examples/*.js`.
 
-**The exe icon.** `cmochicode.ico` (multi-resolution, 16–256 px, from
-`docs/c99-mascot.png`) is compiled into a Windows resource and linked into
-`cmochi.exe`:
+**The exe icon.** `mochiberryc.ico` (256 px, from `mochiberryc.png`) is
+compiled into a Windows resource and linked into `cmochi.exe`:
 
 ```sh
 windres -i cmochicode.rc -o build/icon.o

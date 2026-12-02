@@ -54,6 +54,8 @@ static const Keyword KW[] = {
     {"finally", TK_FINALLY}, {"throw", TK_THROW}, {"in", TK_IN},
     {"of", TK_OF}, {"class", TK_CLASS}, {"extends", TK_EXTENDS},
     {"delete", TK_DELETE}, {"void", TK_VOID}, {"instanceof", TK_INSTANCEOF},
+    {"async", TK_ASYNC}, {"await", TK_AWAIT},
+    {"import", TK_IMPORT}, {"export", TK_EXPORT},
 };
 
 static CmcTokKind kw_lookup(CmcSlice s) {
@@ -66,6 +68,13 @@ static CmcTokKind kw_lookup(CmcSlice s) {
 void cmc_lex_init(CmcLexer *lx, const char *src, size_t len, CmcArena *arena) {
     lx->src = src; lx->len = len; lx->pos = 0;
     lx->line = 1; lx->col = 1; lx->arena = arena;
+    lx->prev_kind = TK_EOF;
+    lx->regex_ok = 1;
+    /* A leading `#!` line is a file shebang, not a JS token. */
+    if (len >= 2 && src[0] == '#' && src[1] == '!') {
+        while (lx->pos < len && src[lx->pos] != '\n') lx->pos++;
+        if (lx->pos < len) { lx->pos++; lx->line++; lx->col = 1; }
+    }
 }
 
 static int peek(CmcLexer *lx) {
@@ -173,8 +182,73 @@ static CmcToken lex_string(CmcLexer *lx, int quote, size_t start, int line, int 
     return t;
 }
 
-CmcToken cmc_lex_next(CmcLexer *lx) {
+/* Which tokens may be followed by a regex literal. */
+static int regex_allowed(CmcLexer *lx) {
+    switch (lx->prev_kind) {
+        case TK_EOF:
+        case TK_IDENT: case TK_NUM: case TK_STR: case TK_BIGINT:
+        case TK_TRUE: case TK_FALSE: case TK_NULL: case TK_UNDEFINED: case TK_THIS:
+        case TK_RPAREN: case TK_RBRACKET: case TK_PLUSPLUS: case TK_MINUSMINUS:
+            return 0;
+        default:
+            return 1;
+    }
+}
+
+/* Lex a regex literal as a string constant (body only; flags skipped). The
+ * C emitter has no regex engine, but accepting literals keeps real-world JS
+ * parseable instead of misreading `/.../` as division. */
+static CmcToken lex_regex(CmcLexer *lx, size_t start, int line, int col) {
+    advance(lx); /* opening slash */
+    size_t bstart = lx->pos;
+    int in_class = 0;
+    while (peek(lx)) {
+        int c = peek(lx);
+        if (c == '\\') { advance(lx); if (peek(lx)) advance(lx); continue; }
+        if (c == '[' && !in_class) { in_class = 1; advance(lx); continue; }
+        if (c == ']' && in_class) { in_class = 0; advance(lx); continue; }
+        if (c == '/' && !in_class) break;
+        advance(lx);
+    }
+    size_t blen = lx->pos - bstart;
+    char *body = (char *)cmc_arena_alloc(lx->arena, blen + 1);
+    memcpy(body, lx->src + bstart, blen);
+    body[blen] = 0;
+    if (peek(lx) == '/') {
+        advance(lx);
+        while (is_ident_char(peek(lx))) advance(lx); /* flags */
+    }
+    CmcToken t = tok(TK_STR, lx, start, line, col);
+    t.text.ptr = body; t.text.len = blen;
+    return t;
+}
+
+/* Template literals: skip escaped backticks (`\``) and `${...}` bodies so an
+ * embedded backslash-backtick does not end the literal early. */
+static CmcToken lex_template(CmcLexer *lx, size_t start, int line, int col) {
+    advance(lx); /* opening backtick */
+    size_t tstart = lx->pos;
+    int braces = 0;
+    while (peek(lx)) {
+        int c = peek(lx);
+        if (c == '\\') { advance(lx); if (peek(lx)) advance(lx); continue; }
+        if (c == '$' && peek2(lx) == '{') { advance(lx); advance(lx); braces++; continue; }
+        if (c == '}' && braces > 0) { advance(lx); braces--; continue; }
+        if (c == '`' && braces == 0) break;
+        advance(lx);
+    }
+    size_t tlen = lx->pos - tstart;
+    if (peek(lx) == '`') advance(lx);
+    char *raw = (char *)cmc_arena_alloc(lx->arena, tlen + 1);
+    memcpy(raw, lx->src + tstart, tlen); raw[tlen] = 0;
+    CmcToken t = tok(TK_TEMPLATE, lx, tstart, line, col);
+    t.text.ptr = raw; t.text.len = tlen;
+    return t;
+}
+
+static CmcToken lex_next_raw(CmcLexer *lx) {
     skip_ws(lx);
+    lx->regex_ok = regex_allowed(lx);
     int line = lx->line, col = lx->col;
     size_t start = lx->pos;
     int c = peek(lx);
@@ -228,19 +302,12 @@ CmcToken cmc_lex_next(CmcLexer *lx) {
     /* strings */
     if (c == '"' || c == '\'') return lex_string(lx, c, start, line, col);
 
-    /* template literal: raw body until the closing backtick */
-    if (c == '`') {
-        advance(lx);
-        size_t tstart = lx->pos;
-        while (peek(lx) && peek(lx) != '`') advance(lx);
-        size_t tlen = lx->pos - tstart;
-        if (peek(lx)) advance(lx); /* closing backtick */
-        char *raw = (char *)cmc_arena_alloc(lx->arena, tlen + 1);
-        memcpy(raw, lx->src + tstart, tlen); raw[tlen] = 0;
-        CmcToken t = tok(TK_TEMPLATE, lx, tstart, line, col);
-        t.text.ptr = raw; t.text.len = tlen;
-        return t;
-    }
+    /* template literal: escape- and ${}-aware raw body */
+    if (c == '`') return lex_template(lx, start, line, col);
+
+    /* regex literal, only where an expression may start */
+    if (c == '/' && peek2(lx) != '/' && peek2(lx) != '*' && lx->regex_ok)
+        return lex_regex(lx, start, line, col);
 
     /* punctuation / operators (longest match first) */
     advance(lx);
@@ -302,4 +369,10 @@ CmcToken cmc_lex_next(CmcLexer *lx) {
             return tok(TK_EOF, lx, start, line, col);
     }
     #undef TWO
+}
+
+CmcToken cmc_lex_next(CmcLexer *lx) {
+    CmcToken t = lex_next_raw(lx);
+    lx->prev_kind = t.kind;
+    return t;
 }

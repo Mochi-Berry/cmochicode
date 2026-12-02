@@ -37,6 +37,7 @@ void uninit_collect(Emit *em, CmcNode *s) {
         case N_FOROF: uninit_collect(em, s->stmt); break;
         case N_BLOCK: for (int i = 0; i < s->nstmts; i++) uninit_collect(em, s->stmts[i]); break;
         case N_SWITCH: for (int i = 0; i < s->ncases; i++) uninit_collect(em, s->cases[i]); break;
+        case N_TRY: uninit_collect(em, s->stmt); uninit_collect(em, s->alt); break;
         default: break;
     }
 }
@@ -53,6 +54,7 @@ void uninit_resolve(Emit *em, CmcNode *s) {
         case N_FOROF: uninit_resolve(em, s->stmt); break;
         case N_BLOCK: for (int i = 0; i < s->nstmts; i++) uninit_resolve(em, s->stmts[i]); break;
         case N_SWITCH: for (int i = 0; i < s->ncases; i++) uninit_resolve(em, s->cases[i]); break;
+        case N_TRY: uninit_resolve(em, s->stmt); uninit_resolve(em, s->alt); break;
         default: break;
     }
 }
@@ -132,15 +134,163 @@ static char *vol_decl_type(Emit *em, const char *name, CmcType t, const char *sn
     return b.s;
 }
 
+static int dyn_assign_scan(CmcNode *n, const char *name) {
+    if (!n) return 0;
+    if (n->kind == N_ASSIGN && n->lhs && n->lhs->kind == N_IDENT &&
+        n->lhs->name && !strcmp(n->lhs->name, name) && n->rhs &&
+        n->rhs->kind == N_CALL && n->rhs->obj && n->rhs->obj->kind == N_MEMBER)
+        return 1;
+    if (dyn_assign_scan(n->lhs, name) || dyn_assign_scan(n->rhs, name) ||
+        dyn_assign_scan(n->obj, name) || dyn_assign_scan(n->prop, name) ||
+        dyn_assign_scan(n->cons, name) || dyn_assign_scan(n->alt, name) ||
+        dyn_assign_scan(n->kind == N_UPDATE ? NULL : n->third, name) || dyn_assign_scan(n->init, name) ||
+        dyn_assign_scan(n->test, name) || dyn_assign_scan(n->update, name) ||
+        dyn_assign_scan(n->stmt, name) || dyn_assign_scan(n->body, name) ||
+        dyn_assign_scan(n->left, name)) return 1;
+    for (int i = 0; i < n->nargs; i++) if (dyn_assign_scan(n->args[i], name)) return 1;
+    for (int i = 0; i < n->nstmts; i++) if (dyn_assign_scan(n->stmts[i], name)) return 1;
+    for (int i = 0; i < n->nelems; i++) if (dyn_assign_scan(n->elems[i], name)) return 1;
+    for (int i = 0; i < n->nprops; i++) if (dyn_assign_scan(n->props[i].value, name)) return 1;
+    for (int i = 0; i < n->nexprs; i++) if (dyn_assign_scan(n->exprs[i], name)) return 1;
+    for (int i = 0; i < n->ncases; i++) {
+        if (dyn_assign_scan(n->case_tests ? n->case_tests[i] : NULL, name)) return 1;
+        if (dyn_assign_scan(n->cases[i], name)) return 1;
+    }
+    return 0;
+}
+
+static int var_needs_mochi(Emit *em, const char *name) {
+    return em->cur_fn && em->cur_fn->body && dyn_assign_scan(em->cur_fn->body, name);
+}
+
 void emit_var_decl(Emit *em, CmcNode *n) {
     for (int i = 0; i < n->nstmts; i++) {
         CmcNode *d = n->stmts[i];
         CmcNode *target = d->lhs;
+        if (em->top_level && target) {
+            const char *ffile, *fsym, *fsig;
+            if (target->kind == N_IDENT && target->name &&
+                cmc_ffi_call_parts(d->rhs, &ffile, &fsym, &fsig)) {
+                Buf st; b_init(&st);
+                cmc_ffi_emit_bind_stmts(em, &st, target->name, ffile, fsym);
+                e_linef(em, "%s", st.s);
+                free(st.s);
+                continue;
+            }
+            if (target->kind == N_IDENT && target->name) {
+                            Buf r; b_init(&r);
+                            EStr e = d->rhs ? emit_expr(em, d->rhs)
+                                            : estr("mochi_null()", CT_UNKNOWN, 0, 0, NULL);
+                            flush_pre(em);
+                            /* arrow assigned to a named var: display the var name in
+                             * `[Function: name]` instead of the internal __cmc_fn_N */
+                            if (d->rhs && d->rhs->kind == N_ARROW && e.code &&
+                                strstr(e.code, "mochi_fn_box_n(")) {
+                                /* the box ends with:  ..., "shimname")  — swap that
+                                 * final literal for the declared variable name */
+                                size_t len = strlen(e.code);
+                                if (len > 3 && e.code[len - 1] == ')' && e.code[len - 2] == '\"') {
+                                    size_t close = len - 2;      /* the closing quote */
+                                    size_t open = close;
+                                    while (open > 0 && e.code[open - 1] != '\"') open--;
+                                    if (open > 0) {
+                                        size_t namelen = strlen(target->name);
+                                        char *nc = (char *)malloc(open + namelen + 2 + (len - close) + 1);
+                                        if (nc) {
+                                            memcpy(nc, e.code, open);
+                                            memcpy(nc + open, target->name, namelen);
+                                            strcpy(nc + open + namelen, e.code + close);
+                                            e.code = nc;
+                                        }
+                                    }
+                                }
+                            }
+                            CmcSym *gs = cmc_env_lookup(&em->env, target->name);
+                if (!gs) gs = cmc_env_decl(&em->env, target->name, e.type, SYM_GLOBAL);
+                CmcType gt = (gs->storage_type != CT_UNKNOWN) ? gs->storage_type : gs->type;
+                if (gt == CT_UNKNOWN || gt == CT_VOID) gt = e.type;
+                if (gt == CT_STR) co_str(em, &r, e);
+                else if (gt == CT_BOOL) co_bool(em, &r, e);
+                else if (cmc_is_numeric(gt)) co_num(em, &r, e);
+                else if (gt == CT_MOCHI_VAL) co_box(&r, e);
+                else b_putf(&r, "(%s)", e.code);
+                e_linef(em, "%s = %s;", target->name, r.s);
+                free(r.s);
+                continue;
+            }
+            if (target->kind == N_DESTRUCT_OBJ || target->kind == N_DESTRUCT_ARR) {
+                EStr src = d->rhs ? emit_expr(em, d->rhs) : estr("mochi_null()", CT_MOCHI_VAL, 0, 0, NULL);
+                flush_pre(em);
+                if (target->kind == N_DESTRUCT_OBJ) {
+                    for (int j = 0; j < target->ndpat; j++) {
+                        CmcNode *val = target->dpat_vals[j];
+                        CmcNode *dv = NULL;
+                        if (val && val->kind == N_ASSIGN) { dv = val->rhs; val = val->lhs; }
+                        if (!val || val->kind != N_IDENT) continue;
+                        const char *key = target->dpat_keys[j]->str;
+                        cmc_env_decl(&em->env, val->name, CT_MOCHI_VAL, SYM_GLOBAL);
+                        if (src.struct_name && !strcmp(src.struct_name, "CmcModule")) {
+                            e_linef(em, "%s = mochi_module_get(%s, \"%s\");", val->name, src.code, key);
+                        } else if (src.struct_name) {
+                            const char *ft = cmc_struct_field_type(src.struct_name, key);
+                            if (ft && (!strcmp(ft, "int") || !strcmp(ft, "int64_t") ||
+                                       !strcmp(ft, "double") || !strcmp(ft, "short") ||
+                                       !strcmp(ft, "long")))
+                                e_linef(em, "%s = mochi_num((double)(%s->%s));",
+                                        val->name, src.code, cmc_field_ident(key));
+                            else if (ft && !strcmp(ft, "const char *"))
+                                e_linef(em, "%s = mochi_str(%s->%s);",
+                                        val->name, src.code, cmc_field_ident(key));
+                            else if (ft && !strcmp(ft, "int"))
+                                e_linef(em, "%s = mochi_bool(%s->%s);",
+                                        val->name, src.code, cmc_field_ident(key));
+                            else
+                                e_linef(em, "%s = mochi_val_get(mochi_obj_box(%s), \"%s\");",
+                                        val->name, src.code, key);
+                        } else {
+                            e_linef(em, "%s = mochi_val_get(%s, \"%s\");", val->name, src.code, key);
+                        }
+                        if (dv) {
+                            EStr dvv = emit_expr(em, dv);
+                            Buf db; b_init(&db); co_box(&db, dvv);
+                            e_linef(em, "if (mochi_val_is_undef(%s)) %s = %s;", val->name, val->name, db.s);
+                                                        free(db.s);
+                        }
+                    }
+                } else {
+                    for (int j = 0; j < target->nelems; j++) {
+                        CmcNode *el = target->elems[j];
+                        if (!el || el->kind != N_IDENT) continue;
+                        cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_GLOBAL);
+                        const char *arr = src.code;
+                        Buf ab; b_init(&ab);
+                        if (src.type != CT_ARR) {
+                            b_putf(&ab, "mochi_arr_or_empty(%s)", src.code);
+                            arr = ab.s;
+                        }
+                        e_linef(em, "%s = mochi_array_get(%s, %d);", el->name, arr, j);
+                        free(ab.s);
+                    }
+                }
+                continue;
+            }
+        }
         if (target->kind == N_DESTRUCT_OBJ || target->kind == N_DESTRUCT_ARR) {
             EStr src = d->rhs ? emit_expr(em, d->rhs) : estr("0", CT_NULL, 0, 0, NULL);
             flush_pre(em);
             if (target->kind == N_DESTRUCT_OBJ) {
                 const char *sname = src.struct_name;
+                if (sname && strcmp(sname, "CmcModule") == 0) {
+                    for (int j = 0; j < target->ndpat; j++) {
+                        const char *key = target->dpat_keys[j]->str;
+                        CmcNode *val = target->dpat_vals[j];
+                        if (val && val->kind == N_ASSIGN) val = val->lhs;
+                        if (!val || val->kind != N_IDENT) continue;
+                        cmc_env_decl(&em->env, val->name, CT_MOCHI_VAL, SYM_LOCAL);
+                        e_linef(em, "mochi_val %s = mochi_module_get(%s, \"%s\");", val->name, src.code, key);
+                    }
+                    continue;
+                }
                 for (int j = 0; j < target->ndpat; j++) {
                     const char *key = target->dpat_keys[j]->str;
                     CmcNode *val = target->dpat_vals[j];
@@ -159,7 +309,7 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                     cmc_env_decl(&em->env, val->name, vt, SYM_LOCAL);
                     if (has_field) {
                         /* SROA: read the field directly, value stays in a register */
-                        e_linef(em, "%s %s = %s->%s;", ft, val->name, src.code, key);
+                        e_linef(em, "%s %s = %s->%s;", ft, val->name, src.code, cmc_field_ident(key));
                     } else {
                         e_linef(em, "%s %s = %s;", ft, val->name, (vt == CT_STR) ? "NULL" :
                                 ((vt == CT_ARR) ? "NULL" : "0"));
@@ -187,10 +337,14 @@ void emit_var_decl(Emit *em, CmcNode *n) {
         const char *name = target->name;
         if (d->rhs == NULL) {
             CmcType t = uninit_type(em, name);
+            if (t == CT_UNKNOWN || t == CT_NULL || t == CT_UNDEF) t = CT_MOCHI_VAL;
             cmc_env_decl(&em->env, name, t, SYM_LOCAL);
             char *va = vol_decl_type(em, name, t, NULL);
-            if (va) { e_linef(em, "%s %s = %s;", va, name, t == CT_STR ? "NULL" : (t == CT_OBJ ? "NULL" : "0")); free(va); }
+            const char *init = (t == CT_STR || t == CT_OBJ) ? "NULL" :
+                               (t == CT_MOCHI_VAL) ? "mochi_null()" : "0";
+            if (va) { e_linef(em, "%s %s = %s;", va, name, init); free(va); }
             else if (t == CT_STR) e_linef(em, "const char *%s = NULL;", name);
+            else if (t == CT_MOCHI_VAL) e_linef(em, "mochi_val %s = mochi_null();", name);
             else e_linef(em, "double %s = 0;", name);
             continue;
         }
@@ -207,9 +361,10 @@ void emit_var_decl(Emit *em, CmcNode *n) {
             fs->native_file = cmc_arena_strndup(em->ctx->arena, file, strlen(file));
             fs->native_sym = cmc_arena_strndup(em->ctx->arena, symnm, strlen(symnm));
             fs->native_sig = cmc_arena_strndup(em->ctx->arena, sig, strlen(sig));
-            cmc_ffi_emit_decl(em, fs->cname, sig);
+            fs->cname = name;
+            cmc_ffi_emit_decl(em, name, sig);
             Buf st; b_init(&st);
-            cmc_ffi_emit_bind_stmts(em, &st, fs->cname, file, symnm);
+            cmc_ffi_emit_bind_stmts(em, &st, name, file, symnm);
             e_linef(em, "%s", st.s);
             free(st.s);
             continue;
@@ -247,22 +402,28 @@ void emit_var_decl(Emit *em, CmcNode *n) {
             else e_linef(em, "double %s = 0;", name);
             continue;
         }
+        if (var_needs_mochi(em, name)) {
+            Buf bx; b_init(&bx); co_box(&bx, e);
+            e.code = cmc_arena_strndup(em->ctx->arena, bx.s, strlen(bx.s));
+            e.type = CT_MOCHI_VAL; e.struct_name = NULL; e.ptr = 0;
+            free(bx.s);
+        }
         CmcType t = e.type;
-        if (t == CT_UNDEF || t == CT_VOID) t = CT_DOUBLE;
-        if (t == CT_UNKNOWN) t = CT_DOUBLE;
+        if (t == CT_UNDEF || t == CT_VOID || t == CT_UNKNOWN || t == CT_NULL) t = CT_MOCHI_VAL;
         CmcSym *s = cmc_env_decl(&em->env, name, t, SYM_LOCAL);
         s->struct_name = e.struct_name;
         if (t == CT_ARR) {
-            CmcType et = cmc_expr_elem_type(em, d->rhs);
-            if (et != CT_UNKNOWN) s->elem_type = et;
-        }
+                    CmcType et = cmc_expr_elem_type(em, d->rhs);
+                    if (getenv("CMC_DEBUG_ARR")) fprintf(stderr, "decl: name=%s rhs_kind=%d et=%d\n", name, d->rhs ? d->rhs->kind : -1, et);
+                    if (et != CT_UNKNOWN) s->elem_type = et;
+                }
         s->heap = (t == CT_OBJ || t == CT_ARR) ? 1 : 0;
         Buf r; b_init(&r);
         switch (t) {
             case CT_STR: co_str(em, &r, e); break;
             case CT_BOOL: co_bool(em, &r, e); break;
             case CT_INT: case CT_INT64: case CT_DOUBLE: co_num(em, &r, e); break;
-            case CT_MOCHI_VAL: b_put(&r, e.code); break;
+            case CT_MOCHI_VAL: co_box(&r, e); break;
             case CT_OBJ: b_putf(&r, "(%s)", e.code); break;
             case CT_ARR: b_putf(&r, "(%s)", e.code); break;
             default: b_put(&r, e.code);
@@ -301,18 +462,23 @@ void emit_block(Emit *em, CmcNode *n) {
 }
 
 void emit_while(Emit *em, CmcNode *n) {
+    if (em->ctx->aot_hints) e_line(em, "/* @mochi.hot_loop */");
     EStr c = emit_expr(em, n->test);
     Buf cond; b_init(&cond);
     co_bool(em, &cond, c);
     e_linef(em, "while (%s) {", cond.s);
     free(cond.s);
     em->indent++;
+    int saved_top = em->top_level;
+    em->top_level = 0;
     emit_stmt(em, n->stmt);
+    em->top_level = saved_top;
     em->indent--;
     e_line(em, "}");
 }
 
 void emit_for(Emit *em, CmcNode *n) {
+    if (em->ctx->aot_hints) e_line(em, "/* @mochi.hot_loop */");
     Buf head; b_init(&head);
     b_put(&head, "for (");
     if (n->init) {
@@ -425,19 +591,27 @@ void emit_for(Emit *em, CmcNode *n) {
 }
 
 void emit_forof(Emit *em, CmcNode *n) {
+    if (em->ctx->aot_hints) e_line(em, "/* @mochi.hot_loop */");
     EStr arr = emit_expr(em, n->test);
     flush_pre(em);
     cmc_env_decl(&em->env, n->left->name, CT_MOCHI_VAL, SYM_LOCAL);
     const char *idx = tmp_name(em, "i");
-    e_linef(em, "for (size_t %s = 0; %s < (%s)->len; %s++) {", idx, idx, arr.code, idx);
-    em->indent++;
-    e_linef(em, "mochi_val %s = (%s)->items[%s];", n->left->name, arr.code, idx);
+    if (arr.type == CT_MOCHI_VAL) {
+        e_linef(em, "for (size_t %s = 0; %s < mochi_val_length(%s); %s++) {", idx, idx, arr.code, idx);
+        em->indent++;
+        e_linef(em, "mochi_val %s = mochi_array_get(mochi_arr_or_empty(%s), %s);", n->left->name, arr.code, idx);
+    } else {
+        e_linef(em, "for (size_t %s = 0; %s < (%s)->len; %s++) {", idx, idx, arr.code, idx);
+        em->indent++;
+        e_linef(em, "mochi_val %s = (%s)->items[%s];", n->left->name, arr.code, idx);
+    }
     emit_stmt(em, n->stmt);
     em->indent--;
     e_line(em, "}");
 }
 
 void emit_forin(Emit *em, CmcNode *n) {
+    if (em->ctx->aot_hints) e_line(em, "/* @mochi.hot_loop */");
     EStr obj = emit_expr(em, n->test);
     flush_pre(em);
     const char *sname = obj.struct_name;
@@ -458,23 +632,41 @@ void emit_forin(Emit *em, CmcNode *n) {
 void emit_switch(Emit *em, CmcNode *n) {
     EStr disc = emit_expr(em, n->test);
     int first = 1;
+    char *pending = NULL;
     for (int i = 0; i < n->ncases; i++) {
         CmcNode *c = n->cases[i];
         CmcNode *t = n->case_tests[i];
+        int hasbody = 0;
+        if (c) for (int j = 0; j < c->nstmts; j++)
+            if (c->stmts[j]->kind != N_BREAK) { hasbody = 1; break; }
+        Buf cond; b_init(&cond);
         if (t) {
             EStr ce = emit_expr(em, t);
-            Buf cond; b_init(&cond);
-            if (disc.type == CT_STR || ce.type == CT_STR) {
+            if (disc.type == CT_MOCHI_VAL || ce.type == CT_MOCHI_VAL) {
+                Buf dl, cl; b_init(&dl); b_init(&cl);
+                co_box(&dl, disc); co_box(&cl, ce);
+                b_putf(&cond, "mochi_val_strict_eq(%s, %s)", dl.s, cl.s);
+                free(dl.s); free(cl.s);
+            } else if (disc.type == CT_STR || ce.type == CT_STR) {
                 em->need_string = 1;
                 b_putf(&cond, "strcmp(%s, %s) == 0", disc.code, ce.code);
             } else {
                 b_putf(&cond, "(%s == %s)", disc.code, ce.code);
             }
-            e_linef(em, "%sif (%s) {", first ? "" : "} else ", cond.s);
-            free(cond.s);
-        } else {
-            e_linef(em, "%s{", first ? "" : "} else ");
+        } else b_put(&cond, "1");
+        if (!hasbody) {
+            if (pending) {
+                Buf merged; b_init(&merged);
+                b_putf(&merged, "(%s || %s)", pending, cond.s);
+                free(pending); pending = merged.s;
+            } else pending = cond.s;
+            continue;
         }
+        Buf full; b_init(&full);
+        if (pending) { b_putf(&full, "(%s || %s)", pending, cond.s); free(pending); pending = NULL; }
+        else b_put(&full, cond.s);
+        e_linef(em, "%sif (%s) {", first ? "" : "} else ", full.s);
+        free(full.s); free(cond.s);
         first = 0;
         em->indent++;
         for (int j = 0; j < c->nstmts; j++) {
@@ -483,13 +675,107 @@ void emit_switch(Emit *em, CmcNode *n) {
         }
         em->indent--;
     }
+    if (pending) {
+        e_linef(em, "%sif (%s) {", first ? "" : "} else ", pending);
+        free(pending);
+        first = 0;
+    }
     if (!first) e_line(em, "}");
+}
+
+static void declare_import_binding(Emit *em, const char *local, const char *exported,
+                                   const char *path_lit, int namespace) {
+    if (!local || !*local || cmc_env_lookup(&em->env, local)) return;
+    em->need_modules = 1;
+    if (namespace) {
+        CmcSym *s = cmc_env_decl(&em->env, local, CT_OBJ, SYM_GLOBAL);
+        s->struct_name = "CmcModule";
+        b_putf(&em->fn_extra, "static CmcModule *%s;\n", local);
+        b_putf(&em->mod_init, "%s = cmochi_require(%s);\n", local, path_lit);
+    } else {
+        cmc_env_decl(&em->env, local, CT_MOCHI_VAL, SYM_GLOBAL);
+        Buf key; b_init(&key); c_lit(&key, exported ? exported : "default");
+        b_putf(&em->fn_extra, "static mochi_val %s;\n", local);
+        b_putf(&em->mod_init, "%s = mochi_module_get(cmochi_require(%s), %s);\n",
+               local, path_lit, key.s);
+        free(key.s);
+    }
+}
+
+void emit_import(Emit *em, CmcNode *n) {
+    const char *spec = n->str ? n->str : "";
+    const char *resolved = cmc_canon_module(em->ctx, spec);
+    Buf lit; b_init(&lit); c_lit(&lit, resolved);
+    if (n->name && n->computed) {
+        declare_import_binding(em, n->name, NULL, lit.s, 1);
+    } else {
+        if (n->name) declare_import_binding(em, n->name, "default", lit.s, 0);
+        for (int i = 0; i < n->ndpat; i++) {
+            const char *exported = n->dpat_keys && n->dpat_keys[i] ? n->dpat_keys[i]->str : "";
+            const char *local = n->dpat_vals && n->dpat_vals[i] ? n->dpat_vals[i]->name : exported;
+            declare_import_binding(em, local, exported, lit.s, 0);
+        }
+    }
+    if (!n->name && n->ndpat == 0) {
+        char side[64];
+        snprintf(side, sizeof side, "cmc_import_side_%d", em->fnid++);
+        b_putf(&em->fn_extra, "static CmcModule *%s;\n", side);
+        b_putf(&em->mod_init, "%s = cmochi_require(%s);\n", side, lit.s);
+        em->need_modules = 1;
+    }
+    free(lit.s);
+}
+
+void emit_export(Emit *em, CmcNode *n) {
+    em->need_modules = 1;
+    if (n->stmt) {
+        emit_stmt(em, n->stmt);
+        if (n->stmt->kind == N_FUNC) {
+            CmcNode *f = n->stmt;
+            const char *nm = f->name ? f->name : f->fname;
+            CmcSym *s = cmc_env_lookup(&em->env, nm);
+            const char *cname = (s && s->cname) ? s->cname : f->fname;
+            Buf key; b_init(&key); c_lit(&key, nm);
+            e_linef(em, "mochi_module_set(cmochi_module_root(), %s, mochi_fn_box_n(__shim_%s, NULL, %s));",
+                    key.s, cname, key.s);
+            free(key.s);
+            return;
+        }
+        if (n->stmt->kind == N_VAR) {
+            for (int i = 0; i < n->stmt->nstmts; i++) {
+                CmcNode *d = n->stmt->stmts[i];
+                if (!d || !d->lhs || d->lhs->kind != N_IDENT || !d->lhs->name) continue;
+                Buf key; b_init(&key); c_lit(&key, d->lhs->name);
+                CmcSym *s = cmc_env_lookup(&em->env, d->lhs->name);
+                Buf val; b_init(&val);
+                if (s && s->type == CT_MOCHI_VAL) b_put(&val, s->cname);
+                else if (s && s->type == CT_STR) b_putf(&val, "mochi_str(%s)", s->cname);
+                else if (s && (s->type == CT_INT || s->type == CT_INT64 || s->type == CT_DOUBLE || s->type == CT_BOOL))
+                    b_putf(&val, "mochi_num(%s)", s->cname);
+                else if (s && s->type == CT_ARR) b_putf(&val, "mochi_arr_box(%s)", s->cname);
+                else b_put(&val, "mochi_undef()");
+                e_linef(em, "mochi_module_set(cmochi_module_root(), %s, %s);", key.s, val.s);
+                free(key.s); free(val.s);
+            }
+        }
+        return;
+    }
+    if (n->lhs) {
+        EStr e = emit_expr(em, n->lhs);
+        flush_pre(em);
+        Buf key, val; b_init(&key); b_init(&val);
+        c_lit(&key, "default"); co_box(&val, e);
+        e_linef(em, "mochi_module_set(cmochi_module_root(), %s, %s);", key.s, val.s);
+        free(key.s); free(val.s);
+    }
 }
 
 void emit_stmt(Emit *em, CmcNode *n) {
     flush_pre(em);
     switch (n->kind) {
         case N_VAR: emit_var_decl(em, n); break;
+        case N_IMPORT: break; /* hoisted to file scope by emit_pass */
+        case N_EXPORT: emit_export(em, n); break;
         case N_FUNC: break; /* hoisted above main() */
         case N_CLASS: break; /* hoisted above main() */
         case N_IF: emit_if(em, n); break;
@@ -510,10 +796,15 @@ void emit_stmt(Emit *em, CmcNode *n) {
         case N_FOROF: emit_forof(em, n); break;
         case N_FORIN: emit_forin(em, n); break;
         case N_RETURN: {
+            CmcType rt = em->cur_fn ? fn_return_type(em->cur_fn) : CT_VOID;
             if (n->lhs) {
                 EStr e = emit_expr(em, n->lhs);
                 Buf r; b_init(&r);
-                if (e.type == CT_STR) co_str(em, &r, e);
+                if (rt == CT_STR) co_str(em, &r, e);
+                else if (rt == CT_MOCHI_VAL) co_box(&r, e);
+                else if (rt == CT_BOOL) co_bool(em, &r, e);
+                else if (cmc_is_numeric(rt)) co_num(em, &r, e);
+                else if (e.type == CT_STR) co_str(em, &r, e);
                 else if (e.type == CT_BOOL) co_bool(em, &r, e);
                 else if (cmc_is_numeric(e.type)) co_num(em, &r, e);
                 else b_put(&r, e.code);
@@ -525,7 +816,9 @@ void emit_stmt(Emit *em, CmcNode *n) {
                 free(r.s);
             } else {
                 for (int ti = 0; ti < em->try_depth; ti++) e_line(em, "mochi_try_pop();");
-                e_line(em, "return;");
+                if (rt == CT_STR) e_line(em, "return NULL;");
+                else if (rt == CT_MOCHI_VAL) e_line(em, "return mochi_undef();");
+                else e_line(em, "return 0;");
             };
             break;
         }
@@ -537,8 +830,9 @@ void emit_stmt(Emit *em, CmcNode *n) {
             /* real unwinding: longjmp to the innermost live try frame */
             EStr e = emit_expr(em, n->lhs);
             Buf r; b_init(&r);
-            co_str(em, &r, e);
-            e_linef(em, "mochi_throw(%s);", r.s);
+            co_box(&r, e);
+            flush_pre(em);
+            e_linef(em, "mochi_throw_value(%s);", r.s);
             free(r.s);
             break;
         }
@@ -563,13 +857,14 @@ void emit_stmt(Emit *em, CmcNode *n) {
             e_line(em, "mochi_try_pop();");   /* the throw did not pop for us */
             if (n->alt) {
                 if (n->third && n->third->kind == N_IDENT) {
-                    cmc_env_decl(&em->env, n->third->name, CT_STR, SYM_LOCAL);
-                    e_linef(em, "const char *%s = mochi_last_thrown ? mochi_last_thrown : \"\";", n->third->name);
+                    cmc_env_decl(&em->env, n->third->name, CT_MOCHI_VAL, SYM_LOCAL);
+                    e_linef(em, "mochi_val %s = mochi_last_thrown_value;", n->third->name);
                 }
                 emit_stmt(em, n->alt);
             }
             em->indent--;
             e_line(em, "}");
+            if (n->cons) emit_stmt(em, n->cons);
             e_line(em, "}");
             break;
         }

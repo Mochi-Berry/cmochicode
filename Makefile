@@ -14,13 +14,16 @@ DL_LIBS =
 endif
 CSRC    = ccompiler/main.c ccompiler/lex.c ccompiler/parse.c ccompiler/ir.c \
           ccompiler/emit.c ccompiler/emit_helpers.c ccompiler/emit_ffi.c \
-          ccompiler/emit_expr.c ccompiler/emit_stmt.c ccompiler/emit_class.c
+          ccompiler/emit_expr.c ccompiler/emit_stmt.c ccompiler/emit_class.c \
+          ccompiler/aot.c
 
-cmochi: $(CSRC) ccompiler/cmochi.h ccompiler/emit_internal.h \
-        runtime/cmochicode_rt.h runtime/cmochi_ffi.h cmochicode.ico
+cmochi: cmochi.exe
+
+cmochi.exe: $(CSRC) ccompiler/cmochi.h ccompiler/emit_internal.h ccompiler/aot.h \
+        runtime/cmochicode_rt.h runtime/cmochi_ffi.h mochiberryc.ico
 	@if command -v windres >/dev/null 2>&1; then \
 	  mkdir -p build && \
-	  echo "  windres: cmochicode.ico -> build/icon.o"; \
+	  echo "  windres: mochiberryc.ico -> build/icon.o"; \
 	  windres -i cmochicode.rc -o build/icon.o && \
 	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC) build/icon.o; \
 	else \
@@ -41,6 +44,7 @@ $(MODULE): mochi_modules/src/cmochicode.c $(CSRC) mochi_modules/include/cmochico
 	    ccompiler/lex.c ccompiler/parse.c ccompiler/ir.c \
 	    ccompiler/emit.c ccompiler/emit_helpers.c ccompiler/emit_ffi.c \
 	    ccompiler/emit_expr.c ccompiler/emit_stmt.c ccompiler/emit_class.c \
+	    ccompiler/aot.c \
 	    -Iccompiler -Iruntime -Imochi_modules/include -I$(ENGINE_INC) -IE:/sevm/native
 
 # Transpile one example and compile the result to a native binary.

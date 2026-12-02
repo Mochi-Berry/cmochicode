@@ -9,6 +9,8 @@
  * output is pure C99.
  */
 #include "cmochi.h"
+#include <stdio.h>
+#include <string.h>
 
 /* ------------------------- symbol table ------------------------- */
 void cmc_env_init(CmcEnv *env, CmcArena *arena) {
@@ -45,7 +47,7 @@ CmcSym *cmc_env_decl(CmcEnv *env, const char *name, CmcType type, CmcSymKind kin
 
 CmcSym *cmc_env_lookup(CmcEnv *env, const char *name) {
     for (CmcScopeNode *s = env->stack; s; s = s->up) {
-        for (int i = 0; i < s->scope.n; i++) {
+        for (int i = s->scope.n - 1; i >= 0; i--) {
             if (strcmp(s->scope.syms[i].name, name) == 0) return &s->scope.syms[i];
         }
     }
@@ -60,6 +62,13 @@ const char *cmc_cname(CmcEnv *env, const char *name) {
 /* ------------------------- type helpers ------------------------- */
 int cmc_is_numeric(CmcType t) {
     return t == CT_INT || t == CT_INT64 || t == CT_DOUBLE;
+}
+
+/* A "boxed" value keeps its dynamic tag at runtime: the emitter cannot know
+ * its concrete JS type statically, so any type question must be answered by
+ * the runtime rather than folded away. */
+int cmc_is_boxed(CmcType t) {
+    return t == CT_MOCHI_VAL || t == CT_UNKNOWN || t == CT_NULL || t == CT_UNDEF;
 }
 
 const char *cmc_type_name(CmcType t) {
@@ -124,12 +133,16 @@ static const char *shape_sig(CmcArena *arena, CmcNode *obj) {
             else if (v->kind == N_BIGINT) t = CT_INT64;
             else if (v->kind == N_STR) t = CT_STR;
             else if (v->kind == N_BOOL) t = CT_BOOL;
-            else if (v->kind == N_NULL) t = CT_NULL;
-            else if (v->kind == N_ARR) t = CT_ARR;
-            else if (v->kind == N_OBJ) t = CT_OBJ;
-        }
+            else if (v->kind == N_ARROW || v->kind == N_FUNC) t = CT_MOCHI_VAL;
+            else if (v->kind == N_NULL) t = CT_MOCHI_VAL;
+                        else if (v->kind == N_UNDEF) t = CT_MOCHI_VAL;
+                        else if (v->kind == N_ARR) t = CT_ARR;
+                        else if (v->kind == N_OBJ) t = CT_OBJ;
+                    }
+                    if (p >= sizeof(buf)) break;
         int n = snprintf(buf + p, sizeof(buf) - p, "%s:%d,", pr->key, (int)t);
-        p += n;
+        if (n < 0 || (size_t)n >= sizeof(buf) - p) { p = sizeof(buf) - 1; break; }
+        p += (size_t)n;
     }
     return cmc_arena_strndup(arena, buf, p);
 }
@@ -149,7 +162,8 @@ const char *cmc_register_shape(CmcArena *arena, CmcNode *obj) {
         CmcShape *ns = (CmcShape *)realloc(g_shapes.shapes, sizeof(CmcShape) * g_shapes.cap);
         g_shapes.shapes = ns;
     }
-    CmcShape *sh = &g_shapes.shapes[g_shapes.n++];
+    int shidx = g_shapes.n++;
+    CmcShape *sh = &g_shapes.shapes[shidx];
     memset(sh, 0, sizeof(*sh));
     sh->sig = sig;
     char nm[32]; snprintf(nm, sizeof nm, "CmcStruct_%d", g_shapes.n);
@@ -162,7 +176,7 @@ const char *cmc_register_shape(CmcArena *arena, CmcNode *obj) {
     int fi = 0;
     for (int i = 0; i < obj->nprops && i < 32; i++) {
         if (obj->props[i].spread || obj->props[i].key == NULL) continue; /* spread: skip */
-        sh->field_names[fi] = obj->props[i].key;
+        sh->field_names[fi] = cmc_field_ident(obj->props[i].key);
         CmcNode *v = obj->props[i].value;
         CmcType t = CT_UNKNOWN;
         if (v) {
@@ -170,13 +184,19 @@ const char *cmc_register_shape(CmcArena *arena, CmcNode *obj) {
             else if (v->kind == N_BIGINT) t = CT_INT64;
             else if (v->kind == N_STR) t = CT_STR;
             else if (v->kind == N_BOOL) t = CT_BOOL;
-            else if (v->kind == N_NULL) t = CT_NULL;
-            else if (v->kind == N_ARR) t = CT_ARR;
-            else if (v->kind == N_OBJ) {
+            /* a method-valued prop has no static C storage: the value only
+             * ever lives in the adapter map, so the field must be dynamic. */
+            else if (v->kind == N_ARROW || v->kind == N_FUNC) t = CT_MOCHI_VAL;
+            else if (v->kind == N_NULL) t = CT_MOCHI_VAL;
+                        else if (v->kind == N_UNDEF) t = CT_MOCHI_VAL;
+                        else if (v->kind == N_ARR) t = CT_ARR;
+                        else if (v->kind == N_OBJ) {
                             t = CT_OBJ;
                             /* a nested object literal gets its own shape, so the field is
                                typed `struct X *` and can be printed recursively */
-                            sh->field_shapes[fi] = cmc_register_shape(arena, v);
+                            const char *nested = cmc_register_shape(arena, v);
+                            sh = &g_shapes.shapes[shidx];
+                            sh->field_shapes[fi] = nested;
                         }
                         else if (v->kind == N_BIN) {
                 /* string concatenation / template-ish expression */
@@ -190,6 +210,87 @@ const char *cmc_register_shape(CmcArena *arena, CmcNode *obj) {
         fi++;
     }
     return sh->name;
+}
+
+const char *cmc_field_ident(const char *key);
+/* ---------- JS key -> C field name ----------
+ * JS object keys are arbitrary strings (`"a-b"`, `""`, `"0"`, `"xx zz"`,
+ * digits first, C keywords). A C struct member must be a real identifier, so
+ * every character outside [A-Za-z0-9_] is folded into `_` plus its decimal
+ * code point: the mapping is injective ("a-b" -> a_45b, "0" -> _48,
+ * "xx zz" -> xx_32zz) and deterministic, so a lookup of the same key
+ * reproduces the same field name. Result strings live in a growable
+ * read-only buffer: callers (the shape table) keep pointers into it, so
+ * nothing here may be a per-call stack/temporary buffer. */
+static char g_ident_buf[262144];   /* fixed size: callers keep pointers into it */
+static size_t g_ident_pos = 0;
+
+static char *ident_room(size_t n) {
+    if (g_ident_pos + n > sizeof g_ident_buf) return NULL;
+    return g_ident_buf + g_ident_pos;
+}
+
+static int key_is_ident(const char *k) {
+    if (!k || !*k) return 0;
+    if (!((*k >= 'a' && *k <= 'z') || (*k >= 'A' && *k <= 'Z') || *k == '_')) return 0;
+    for (const char *p = k + 1; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_')) return 0;
+    return 1;
+}
+
+const char *cmc_field_ident(const char *key) {
+    static const char *kw[] = {
+        "auto","break","case","char","const","continue","default","do","double",
+        "else","enum","extern","float","for","goto","if","inline","int","long",
+        "register","restrict","return","short","signed","sizeof","static","struct",
+        "switch","typedef","union","unsigned","void","volatile","while","_Bool",
+        "_Complex","_Imaginary",NULL
+    };
+    if (!key) return key;
+    for (int i = 0; kw[i]; i++)
+        if (strcmp(key, kw[i]) == 0) {
+            static const char *map[] = {
+                "cmc_kw_auto","cmc_kw_break","cmc_kw_case","cmc_kw_char","cmc_kw_const",
+                "cmc_kw_continue","cmc_kw_default","cmc_kw_do","cmc_kw_double",
+                "cmc_kw_else","cmc_kw_enum","cmc_kw_extern","cmc_kw_float","cmc_kw_for",
+                "cmc_kw_goto","cmc_kw_if","cmc_kw_inline","cmc_kw_int","cmc_kw_long",
+                "cmc_kw_register","cmc_kw_restrict","cmc_kw_return","cmc_kw_short",
+                "cmc_kw_signed","cmc_kw_sizeof","cmc_kw_static","cmc_kw_struct",
+                "cmc_kw_switch","cmc_kw_typedef","cmc_kw_union","cmc_kw_unsigned",
+                "cmc_kw_void","cmc_kw_volatile","cmc_kw_while","cmc_kw_bool",
+                "cmc_kw_complex","cmc_kw_imaginary",NULL
+            };
+            return map[i];
+        }
+    if (key_is_ident(key)) return key;
+    /* fold the key into a legal, injective C identifier */
+    size_t need = strlen(key) * 4 + 16;
+    char *dst = ident_room(need);
+    if (!dst) return key;
+    char *out = dst;
+    size_t i = 0;
+    if (*key == '\0') { *out++ = '_'; *out++ = 'e'; *out++ = 'm'; *out++ = 'p'; *out++ = 't'; *out++ = 'y'; }
+    for (; key[i]; i++) {
+        char c = key[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            *out++ = c;
+        } else {
+            *out++ = '_';
+            out += snprintf(out, 8, "%u", (unsigned char)c);
+        }
+    }
+    if (out == dst) *out++ = '_';           /* empty key must not disappear */
+        if (*dst >= '0' && *dst <= '9') {       /* identifiers may not start with a digit */
+        int n = (int)(out - dst);
+        for (int j = n; j > 0; j--) dst[j] = dst[j-1];
+        *dst = '_';
+        out++;
+    }
+    *out = '\0';
+    g_ident_pos = (size_t)(dst - g_ident_buf) + (size_t)(out - dst) + 1;
+    return dst;
 }
 
 const char *cmc_shape_name_for(const char *sig_or_name);
@@ -209,7 +310,7 @@ const char *cmc_struct_field_type(const char *struct_name, const char *field) {
     for (int i = 0; i < g_shapes.n; i++) {
         if (strcmp(g_shapes.shapes[i].name, struct_name) == 0) {
             for (int j = 0; j < g_shapes.shapes[i].nfields; j++) {
-                if (strcmp(g_shapes.shapes[i].field_names[j], field) == 0)
+                if (strcmp(g_shapes.shapes[i].field_names[j], cmc_field_ident(field)) == 0)
                     return field_type_str(&g_shapes.shapes[i], j);
             }
         }
@@ -223,7 +324,7 @@ CmcType cmc_struct_field_kind(const char *struct_name, const char *field) {
     for (int i = 0; i < g_shapes.n; i++) {
         if (strcmp(g_shapes.shapes[i].name, struct_name) == 0) {
             for (int j = 0; j < g_shapes.shapes[i].nfields; j++) {
-                if (strcmp(g_shapes.shapes[i].field_names[j], field) == 0)
+                if (strcmp(g_shapes.shapes[i].field_names[j], cmc_field_ident(field)) == 0)
                     return g_shapes.shapes[i].field_types[j];
             }
         }
@@ -268,7 +369,7 @@ const char *cmc_struct_field_shape(const char *struct_name, const char *field) {
     for (int i = 0; i < g_shapes.n; i++) {
         if (strcmp(g_shapes.shapes[i].name, struct_name) != 0) continue;
         for (int j = 0; j < g_shapes.shapes[i].nfields; j++)
-            if (strcmp(g_shapes.shapes[i].field_names[j], field) == 0)
+            if (strcmp(g_shapes.shapes[i].field_names[j], cmc_field_ident(field)) == 0)
                 return g_shapes.shapes[i].field_shapes[j];
     }
     return NULL;
@@ -310,7 +411,7 @@ void cmc_shape_remove_field(const char *sn, const char *field) {
     for (int i = 0; i < g_shapes.n; i++) {
         if (strcmp(g_shapes.shapes[i].name, sn) != 0) continue;
         for (int j = 0; j < g_shapes.shapes[i].nfields; j++)
-            if (strcmp(g_shapes.shapes[i].field_names[j], field) == 0) {
+            if (strcmp(g_shapes.shapes[i].field_names[j], cmc_field_ident(field)) == 0) {
                 for (int k = j; k < g_shapes.shapes[i].nfields - 1; k++) {
                     g_shapes.shapes[i].field_names[k] = g_shapes.shapes[i].field_names[k+1];
                     g_shapes.shapes[i].field_types[k] = g_shapes.shapes[i].field_types[k+1];
@@ -337,6 +438,18 @@ void cmc_record_param_shape(const char *fn, const char *param, const char *sname
     if (!fn || !param || !sname) return;
     for (int i = 0; i < g_param_shapes_n; i++)
         if (strcmp(g_param_shapes[i].fn, fn) == 0 && strcmp(g_param_shapes[i].param, param) == 0) {
+            /* A shape may only stand for a param when EVERY call site passes
+             * that same shape. Anything else (a non-object arg seen earlier, a
+             * second, different shape, or an already-dynamic param) makes the
+             * function polymorphic: keep the dynamically tagged value. */
+            CmcType old = g_param_shapes[i].type;
+            const char *osn = g_param_shapes[i].sname;
+            if (old == CT_MOCHI_VAL || (old != CT_OBJ && old != CT_UNKNOWN) ||
+                (osn && strcmp(osn, sname) != 0)) {
+                g_param_shapes[i].sname = NULL;
+                g_param_shapes[i].type = CT_MOCHI_VAL;
+                return;
+            }
             g_param_shapes[i].sname = sname;
             g_param_shapes[i].type = CT_OBJ;
             return;
@@ -370,6 +483,15 @@ void cmc_record_param_type(const char *fn, const char *param, CmcType t) {
                 g_param_shapes[i].type = CT_DOUBLE;
                 return;
             }
+            /* A struct shape learned from ONE call site must only survive when
+             * every other call site passes an object too. A shape + a non-object
+             * arg means the function is polymorphic: drop the shape so the param
+             * falls back to the dynamically tagged value. */
+            if (old == CT_OBJ && (t != CT_OBJ || !g_param_shapes[i].sname)) {
+                g_param_shapes[i].sname = NULL;
+                g_param_shapes[i].type = CT_MOCHI_VAL;
+                return;
+            }
             g_param_shapes[i].type = (old == CT_UNKNOWN || old == t) ? t : CT_MOCHI_VAL;
             return;
         }
@@ -397,7 +519,7 @@ void cmc_shape_widen_field(const char *struct_name, const char *field, CmcType t
     for (int i = 0; i < g_shapes.n; i++) {
         if (strcmp(g_shapes.shapes[i].name, struct_name) != 0) continue;
         for (int j = 0; j < g_shapes.shapes[i].nfields; j++)
-            if (strcmp(g_shapes.shapes[i].field_names[j], field) == 0) {
+            if (strcmp(g_shapes.shapes[i].field_names[j], cmc_field_ident(field)) == 0) {
                 CmcType cur = g_shapes.shapes[i].field_types[j];
                 if (cur == CT_MOCHI_VAL && t != CT_MOCHI_VAL) return; /* never downgrade a dynamic field */
                 g_shapes.shapes[i].field_types[j] = t;
@@ -411,14 +533,23 @@ void cmc_shape_add_field(const char *struct_name, const char *field, CmcType t) 
     for (int i = 0; i < g_shapes.n; i++) {
         if (strcmp(g_shapes.shapes[i].name, struct_name) != 0) continue;
         for (int j = 0; j < g_shapes.shapes[i].nfields; j++)
-            if (strcmp(g_shapes.shapes[i].field_names[j], field) == 0) return; /* already there */
+            if (strcmp(g_shapes.shapes[i].field_names[j], cmc_field_ident(field)) == 0) return; /* already there */
         if (g_shapes.shapes[i].nfields < 32) {
             int n = g_shapes.shapes[i].nfields++;
-            g_shapes.shapes[i].field_names[n] = field;
+            g_shapes.shapes[i].field_names[n] = cmc_field_ident(field);
             g_shapes.shapes[i].field_types[n] = t;
         }
         return;
     }
+}
+void cmc_shape_copy_fields(const char *dst, const char *src) {
+    int si = -1;
+    for (int i = 0; i < g_shapes.n; i++)
+        if (strcmp(g_shapes.shapes[i].name, src) == 0) { si = i; break; }
+    if (si < 0) return;
+    for (int j = 0; j < g_shapes.shapes[si].nfields; j++)
+        cmc_shape_add_field(dst, g_shapes.shapes[si].field_names[j],
+                            g_shapes.shapes[si].field_types[j]);
 }
 
 /* Reorder a shape's fields to match JS property insertion order (spread
@@ -465,14 +596,24 @@ CmcType cmc_type_of(CmcCtx *ctx, CmcEnv *env, CmcNode *n) {
         case N_BOOL:   return CT_BOOL;
         case N_NULL:   return CT_NULL;
         case N_UNDEF:  return CT_UNDEF;
-        case N_THIS:   return CT_UNKNOWN;
+        case N_THIS:   return CT_MOCHI_VAL;
         case N_IDENT: {
             CmcSym *s = cmc_env_lookup(env, n->name);
-            return s ? s->type : CT_UNKNOWN;
+            return s ? s->type : CT_MOCHI_VAL;
         }
         case N_MEMBER: {
-            CmcType ot = cmc_type_of(ctx, env, n->obj);
-            if (n->computed) return ot == CT_ARR ? CT_MOCHI_VAL : (ot == CT_STR ? CT_STR : CT_UNKNOWN);
+                    CmcType ot = cmc_type_of(ctx, env, n->obj);
+                    if (n->computed) {
+                        /* A runtime key on an ARRAY is an index; on a STRING it is
+                         * charAt (a string). On an OBJECT it is a dynamic property
+                         * read, which the shape's get helper boxes into a mochi_val:
+                         * typing it as the static field's C type would print the value
+                         * with the wrong printf verb (and compile-fail on typed args).
+                         * Only as a CALL target it is a stored-function call. */
+                        if (ot == CT_ARR) return CT_MOCHI_VAL;
+                        if (ot == CT_STR && !(n->third && n->third->kind == N_CALL)) return CT_STR;
+                        return CT_MOCHI_VAL;
+                    }
             const char *prop = n->prop ? n->prop->name : "";
             if (ot == CT_ARR && strcmp(prop, "length") == 0) return CT_INT;
             if (ot == CT_STR && strcmp(prop, "length") == 0) return CT_INT;
@@ -485,16 +626,16 @@ CmcType cmc_type_of(CmcCtx *ctx, CmcEnv *env, CmcNode *n) {
                         for (int i = 0; i < g_shapes.n; i++) {
                             if (strcmp(g_shapes.shapes[i].name, s->struct_name) == 0) {
                                 for (int j = 0; j < g_shapes.shapes[i].nfields; j++) {
-                                    if (strcmp(g_shapes.shapes[i].field_names[j], prop) == 0)
+                                    if (strcmp(g_shapes.shapes[i].field_names[j], cmc_field_ident(prop)) == 0)
                                         return g_shapes.shapes[i].field_types[j];
                                 }
                             }
                         }
                     }
                 }
-                return CT_UNKNOWN;
+                return CT_MOCHI_VAL;
             }
-            return CT_UNKNOWN;
+            return CT_MOCHI_VAL;
         }
         case N_CALL: {
             CmcNode *callee = n->obj;
@@ -524,17 +665,29 @@ CmcType cmc_type_of(CmcCtx *ctx, CmcEnv *env, CmcNode *n) {
                 CmcType ot = cmc_type_of(ctx, env, callee->obj);
                 const char *prop = callee->prop ? callee->prop->name : "";
                 if (ot == CT_ARR) {
-                    if (strcmp(prop, "push") == 0 || strcmp(prop, "pop") == 0 ||
-                        strcmp(prop, "length") == 0) return CT_INT;
-                    if (strcmp(prop, "join") == 0) return CT_STR;
-                }
+                                    if (strcmp(prop, "push") == 0 || strcmp(prop, "pop") == 0 ||
+                                        strcmp(prop, "length") == 0) return CT_INT;
+                                    if (strcmp(prop, "join") == 0) return CT_STR;
+                                    /* array-returning methods: the result stays an array, so a
+                                     * `var d = a.map(...)` binding must print with inspect() */
+                                    if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+                                        strcmp(prop, "slice") == 0 || strcmp(prop, "concat") == 0 ||
+                                        strcmp(prop, "flat") == 0 || strcmp(prop, "splice") == 0 ||
+                                        strcmp(prop, "reverse") == 0 || strcmp(prop, "sort") == 0 ||
+                                        strcmp(prop, "fill") == 0) return CT_ARR;
+                                    if (strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
+                                                            strcmp(prop, "includes") == 0) return CT_BOOL;
+                                                        if (strcmp(prop, "findIndex") == 0 || strcmp(prop, "indexOf") == 0 ||
+                                                            strcmp(prop, "lastIndexOf") == 0) return CT_INT;
+                                }
                 if (ot == CT_STR) {
                     if (strcmp(prop, "indexOf") == 0 || strcmp(prop, "includes") == 0 ||
                         strcmp(prop, "startsWith") == 0) return CT_INT;
+                    if (strcmp(prop, "split") == 0 || strcmp(prop, "match") == 0) return CT_ARR;
                     return CT_STR;
                 }
             }
-            return CT_UNKNOWN;
+            return CT_MOCHI_VAL;
         }
         case N_BIN: {
             if (n->op == TK_PLUS) {
@@ -593,4 +746,184 @@ static int uses_as_arg(CmcNode *node, const char *name) {
 int cmc_var_escapes(CmcNode *fn, const char *name) {
     /* conservative: escapes if the value is returned or passed as an arg */
     return uses_as_arg(fn, name);
+}
+
+/* ------------------------- module resolution ------------------------- */
+static int cmc_file_exists(const char *path) {
+    FILE *f;
+    if (!path || !*path) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static char *cmc_path_join(CmcArena *a, const char *lhs, const char *rhs) {
+    size_t n, m;
+    char *out;
+    if (!lhs || !*lhs) return cmc_arena_strndup(a, rhs, strlen(rhs));
+    n = strlen(lhs); m = strlen(rhs);
+    out = (char *)cmc_arena_alloc(a, n + m + 2);
+    memcpy(out, lhs, n);
+    if (lhs[n-1] != '/' && lhs[n-1] != '\\') out[n++] = '/';
+    memcpy(out + n, rhs, m + 1);
+    return out;
+}
+
+/* Minimal JSON string-field reader (enough for package.json/manifest.json). */
+static char *cmc_json_field(CmcArena *a, const char *path, const char *key) {
+    FILE *f = fopen(path, "rb");
+    char *buf, *pat, *found;
+    long sz;
+    size_t i, j;
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return NULL; }
+    buf = (char *)cmc_arena_alloc(a, (size_t)sz + 1);
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return NULL; }
+    buf[sz] = 0;
+    fclose(f);
+    pat = (char *)cmc_arena_alloc(a, strlen(key) + 3);
+    snprintf(pat, strlen(key) + 3, "\"%s\"", key);
+    found = strstr(buf, pat);
+    if (!found) return NULL;
+    i = (size_t)(found - buf) + strlen(pat);
+    while (i < (size_t)sz && buf[i] != ':') i++;
+    while (i < (size_t)sz && (buf[i] == ':' || buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    if (i >= (size_t)sz || buf[i] != '"') return NULL;
+    i++;
+    j = i;
+    while (j < (size_t)sz && buf[j] != '"') {
+        if (buf[j] == '\\' && j + 1 < (size_t)sz) j++;
+        j++;
+    }
+    return cmc_arena_strndup(a, buf + i, j - i);
+}
+
+static const char *cmc_try_path(CmcCtx *ctx, const char *path) {
+    if (cmc_file_exists(path)) return cmc_arena_strndup(ctx->arena, path, strlen(path));
+    return NULL;
+}
+
+static const char *cmc_try_dir_module(CmcCtx *ctx, const char *dir, const char *spec) {
+    static const char *suff[] = {".js", ".mjs", ".cjs", ".json", ""};
+    const char *roots[] = {"node_modules", "mochi_modules", NULL};
+    int r, i;
+    for (r = 0; roots[r]; r++) {
+        const char *pkg = cmc_path_join(ctx->arena, dir, roots[r]);
+        pkg = cmc_path_join(ctx->arena, pkg, spec);
+        for (i = 0; i < (int)(sizeof(suff) / sizeof(suff[0])); i++) {
+            const char *cand = pkg;
+            if (*suff[i]) cand = cmc_path_join(ctx->arena, pkg, suff[i]);
+            {
+                const char *p = cmc_try_path(ctx, cand);
+                if (p) return p;
+            }
+        }
+        {
+            const char *pj = cmc_path_join(ctx->arena, pkg, "package.json");
+            if (cmc_file_exists(pj)) {
+                static const char *fields[] = {"main", "module", "entry", "output", NULL};
+                int k;
+                for (k = 0; fields[k]; k++) {
+                    char *rel = cmc_json_field(ctx->arena, pj, fields[k]);
+                    const char *cand;
+                    if (!rel || !*rel) continue;
+                    cand = cmc_path_join(ctx->arena, pkg, rel);
+                    {
+                        const char *p = cmc_try_path(ctx, cand);
+                        if (p) return p;
+                    }
+                    cand = cmc_path_join(ctx->arena, cand, "index.js");
+                    {
+                        const char *p = cmc_try_path(ctx, cand);
+                        if (p) return p;
+                    }
+                }
+            }
+        }
+        {
+            const char *cand = cmc_path_join(ctx->arena, pkg, "index.js");
+            const char *p = cmc_try_path(ctx, cand);
+            if (p) return p;
+        }
+    }
+    return NULL;
+}
+
+const char *cmc_canon_module(CmcCtx *ctx, const char *spec) {
+    int i;
+    if (!ctx || !spec) return spec;
+    for (i = 0; i < ctx->naliases; i++)
+        if (ctx->aliases[i].spec && !strcmp(ctx->aliases[i].spec, spec))
+            return ctx->aliases[i].id;
+    return cmc_resolve_module(ctx, spec);
+}
+
+const char *cmc_resolve_module(CmcCtx *ctx, const char *spec) {
+    const char *base, *p, *suff[] = {".js", ".mjs", ".cjs", ".json", ""};
+    char *cand;
+    int i;
+    if (!ctx || !spec || !*spec) return spec;
+    if (spec[0] == '/' || spec[0] == '\\' || (spec[0] && spec[1] == ':'))
+        base = "";
+    else
+        base = ctx->module_dir ? ctx->module_dir : ".";
+
+    for (i = 0; i < (int)(sizeof(suff) / sizeof(suff[0])); i++) {
+        cand = cmc_path_join(ctx->arena, base, spec);
+        if (*suff[i]) cand = cmc_path_join(ctx->arena, cand, suff[i]);
+        p = cmc_try_path(ctx, cand);
+        if (p) return p;
+    }
+    for (i = 0; i < 2; i++) {
+        const char *mf = i ? "manifest.json" : "package.json";
+        cand = cmc_path_join(ctx->arena, base, spec);
+        cand = cmc_path_join(ctx->arena, cand, mf);
+        if (cmc_file_exists(cand)) {
+            static const char *fields[] = {"main", "module", "entry", "output", "native_entry", NULL};
+            int k;
+            for (k = 0; fields[k]; k++) {
+                char *rel = cmc_json_field(ctx->arena, cand, fields[k]);
+                const char *dir;
+                size_t n;
+                if (!rel || !*rel) continue;
+                n = strlen(cand);
+                dir = cmc_arena_strndup(ctx->arena, cand, n);
+                while (n > 0 && dir[n-1] != '/' && dir[n-1] != '\\') n--;
+                if (n) ((char *)dir)[n-1] = 0;
+                cand = cmc_path_join(ctx->arena, dir, rel);
+                p = cmc_try_path(ctx, cand);
+                if (p) return p;
+            }
+        }
+    }
+    if (ctx->manifest && cmc_file_exists(ctx->manifest)) {
+        static const char *fields[] = {"entry", "output", "native_entry", "main", NULL};
+        int k;
+        for (k = 0; fields[k]; k++) {
+            char *rel = cmc_json_field(ctx->arena, ctx->manifest, fields[k]);
+            if (!rel || !*rel) continue;
+            p = cmc_try_path(ctx, rel);
+            if (p) return p;
+        }
+    }
+    /* upward node_modules / mochi_modules walk, like Node/mochinode */
+    {
+        char *dir = cmc_arena_strndup(ctx->arena, base ? base : ".", strlen(base ? base : "."));
+        for (;;) {
+            p = cmc_try_dir_module(ctx, dir, spec);
+            if (p) return p;
+            {
+                size_t n = strlen(dir);
+                while (n > 0 && dir[n-1] != '/' && dir[n-1] != '\\') n--;
+                if (n == 0) break;
+                n--;
+                while (n > 0 && dir[n-1] != '/' && dir[n-1] != '\\') n--;
+                if (n == 0) { dir[0] = '.'; dir[1] = 0; break; }
+                dir[n] = 0;
+            }
+        }
+    }
+    return spec;
 }
