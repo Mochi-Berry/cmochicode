@@ -736,7 +736,7 @@ static inline int mochi_val_strict_eq(mochi_val a, mochi_val b) {
     if (a.t == 4 || a.t == 5 || b.t == 4 || b.t == 5) return 0;  /* object vs primitive */
     return mochi_val_num(a) == mochi_val_num(b);       /* number/string/bool coerce */
 }
-static inline int mochi_val_bool(mochi_val v)    { return v.t==2 ? (int)v.n : (v.t==3 || v.t==6 ? 0 : (v.t==1 ? (v.s[0]!=0) : (v.n!=0))); }
+static inline int mochi_val_bool(mochi_val v)    { return v.t==2 ? (int)v.n : (v.t==3 || v.t==6 ? 0 : (v.t==1 ? (v.s[0]!=0) : (v.n!=0 && v.n==v.n))); }
 
 /* ---------- dynamic array ops ---------- */
 static inline mochi_array *mochi_array_new(void) {

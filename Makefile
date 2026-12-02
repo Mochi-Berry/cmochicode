@@ -15,7 +15,7 @@ endif
 CSRC    = ccompiler/main.c ccompiler/lex.c ccompiler/parse.c ccompiler/ir.c \
           ccompiler/emit.c ccompiler/emit_helpers.c ccompiler/emit_ffi.c \
           ccompiler/emit_expr.c ccompiler/emit_stmt.c ccompiler/emit_class.c \
-          ccompiler/aot.c
+          ccompiler/aot.c ccompiler/opt.c
 
 cmochi: cmochi.exe
 
@@ -44,7 +44,7 @@ $(MODULE): mochi_modules/src/cmochicode.c $(CSRC) mochi_modules/include/cmochico
 	    ccompiler/lex.c ccompiler/parse.c ccompiler/ir.c \
 	    ccompiler/emit.c ccompiler/emit_helpers.c ccompiler/emit_ffi.c \
 	    ccompiler/emit_expr.c ccompiler/emit_stmt.c ccompiler/emit_class.c \
-	    ccompiler/aot.c \
+	    ccompiler/aot.c ccompiler/opt.c \
 	    -Iccompiler -Iruntime -Imochi_modules/include -I$(ENGINE_INC) -IE:/sevm/native
 
 # Transpile one example and compile the result to a native binary.

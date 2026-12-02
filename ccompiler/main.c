@@ -164,6 +164,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s\n", ctx.errbuf);
         return 1;
     }
+    /* BerryReOPT: build-time constant folding + literal propagation.
+     * Runs before emit and AOT bundling so both see the folded tree. The
+     * pass is entirely AST-local and semantics-preserving; see opt.c. */
+    cmc_optimize(&ctx, prog);
     char *code = cmc_emit(&ctx, prog);
 
     int rc = 0;
