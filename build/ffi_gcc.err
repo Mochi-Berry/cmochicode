@@ -1,0 +1,39 @@
+build/ffi.c: In function 'main':
+build/ffi.c:42:16: error: passing argument 1 of 'atof' from incompatible pointer type [-Wincompatible-pointer-types]
+   42 |     add = atof(__nat_0);
+      |                ^~~~~~~
+      |                |
+      |                int (*)(int,  int)
+In file included from build/ffi.c:3:
+C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.MCF.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/x86_64-w64-mingw32/include/stdlib.h:431:35: note: expected 'const char *' but argument is of type 'int (*)(int,  int)'
+  431 |   double __cdecl atof(const char *_String);
+      |                       ~~~~~~~~~~~~^~~~~~~
+build/ffi.c:48:13: error: assignment to 'const char *' from incompatible pointer type 'const char * (*)(void)' [-Wincompatible-pointer-types]
+   48 |     version = __nat_2;
+      |             ^
+build/ffi.c:54:18: error: passing argument 1 of 'atof' from incompatible pointer type [-Wincompatible-pointer-types]
+   54 |     scale = atof(__nat_4);
+      |                  ^~~~~~~
+      |                  |
+      |                  double (*)(double,  double)
+C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.MCF.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/x86_64-w64-mingw32/include/stdlib.h:431:35: note: expected 'const char *' but argument is of type 'double (*)(double,  double)'
+  431 |   double __cdecl atof(const char *_String);
+      |                       ~~~~~~~~~~~~^~~~~~~
+build/ffi.c:55:17: error: called object 'add' is not a function or function pointer
+   55 | double __arg6 = (add)(3, 4);
+      |                 ^
+build/ffi.c:25:12: note: declared here
+   25 | static int add;
+      |            ^~~
+build/ffi.c:57:17: error: called object 'version' is not a function or function pointer
+   57 | double __arg7 = (version)();
+      |                 ^
+build/ffi.c:26:21: note: declared here
+   26 | static const char * version;
+      |                     ^~~~~~~
+build/ffi.c:59:17: error: called object 'scale' is not a function or function pointer
+   59 | double __arg8 = (scale)(1.5, 2);
+      |                 ^
+build/ffi.c:27:15: note: declared here
+   27 | static double scale;
+      |               ^~~~~

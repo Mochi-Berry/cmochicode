@@ -1,0 +1,1 @@
+cmochi: build/probe/string_slice_replace.js -> build/out/string_slice_replace_c99.c

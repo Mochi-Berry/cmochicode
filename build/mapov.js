@@ -1,0 +1,10 @@
+var d = { a: 1, b: "x" };
+var k = "newkey";
+d[k] = 5;
+console.log("read-new", d[k]);
+d[k] = "str";
+console.log("read-new2", d[k]);
+var k2 = "other";
+d[k2] = true;
+console.log("read-new3", d[k2], "old", d.a, d.b);
+console.log("static-unknown", d["missing"]);

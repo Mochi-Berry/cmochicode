@@ -1,0 +1,1 @@
+cmochi: examples/dynamic_key.js -> build/dynamic_key.c

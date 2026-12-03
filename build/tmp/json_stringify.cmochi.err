@@ -1,0 +1,1 @@
+cmochi: build/probe/json_stringify.js -> build/out/json_stringify_c99.c

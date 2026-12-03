@@ -1,0 +1,1 @@
+cmochi: examples/json_stringify.js -> build/json_stringify.c

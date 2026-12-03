@@ -1,0 +1,1 @@
+cmochi: examples/object_api.js -> build/object_api.c

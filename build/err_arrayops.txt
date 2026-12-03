@@ -1,0 +1,1 @@
+cmochi: examples/arrayops.js -> build/arrayops.c

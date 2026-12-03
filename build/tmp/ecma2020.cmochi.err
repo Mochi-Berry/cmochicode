@@ -1,0 +1,1 @@
+cmochi: examples/ecma2020.js -> build/out/ecma2020_c99.c

@@ -1,0 +1,14 @@
+console.log("t-num", typeof 1);
+console.log("t-str", typeof "a");
+console.log("t-undef", typeof undefined);
+console.log("t-null", typeof null);
+console.log("t-bool", typeof true);
+console.log("t-obj", typeof {});
+console.log("t-arr", typeof []);
+console.log("loose-num-str", 1 == "1");
+console.log("strict-num-str", 1 === "1");
+console.log("loose-null-undef", null == undefined);
+console.log("strict-null-undef", null === undefined);
+console.log("loose-str", "a" == "a");
+console.log("strict-str", "a" === "a");
+console.log("loose-bool-num", true == 1);

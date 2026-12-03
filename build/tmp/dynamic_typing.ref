@@ -1,0 +1,10 @@
+str-write str
+bool-write true
+double-write 2.5
+num-write 42
+str->num 99
+promote 1.5
+dyn-add 5 2
+fn-write was-number
+fn-write2 7
+full { a: 42 } { name: 99 } { n: 1.5 } { a: 1, x: 5 } { v: 7 }

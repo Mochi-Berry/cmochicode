@@ -1,0 +1,5 @@
+computed 42 1
+forof 6
+method 7 15
+name a
+name b

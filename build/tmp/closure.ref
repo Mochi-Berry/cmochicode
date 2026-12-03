@@ -1,0 +1,7 @@
+counter 1 2 3
+independent 1 2
+adder 112 6
+nested 6
+global global!
+var-loop 13 13 13
+let-loop 10 11 12

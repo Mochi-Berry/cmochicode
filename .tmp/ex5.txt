@@ -1,0 +1,1 @@
+== cmochicode suite: ok=37 bad=0 total=37

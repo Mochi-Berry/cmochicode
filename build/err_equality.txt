@@ -1,0 +1,1 @@
+cmochi: examples/equality.js -> build/equality.c

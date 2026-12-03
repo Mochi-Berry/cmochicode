@@ -67,7 +67,7 @@ static int child_count(CmcNode *n) {
     if (n->prop) c++;
     if (n->lhs) c++;
     if (n->rhs) c++;
-    if (n->third) c++;
+    if (n->third && (void *)n->third != (void *)1) c++;   /* prefix sentinel is not a child */
     if (n->init) c++;
     if (n->test) c++;
     if (n->update) c++;
@@ -94,7 +94,7 @@ static CmcNode *child_at(CmcNode *n, int *idx) {
     if (n->prop) { if ((*idx)-- == 0) return n->prop; }
     if (n->lhs) { if ((*idx)-- == 0) return n->lhs; }
     if (n->rhs) { if ((*idx)-- == 0) return n->rhs; }
-    if (n->third) { if ((*idx)-- == 0) return n->third; }
+    if (n->third && (void *)n->third != (void *)1) { if ((*idx)-- == 0) return n->third; }
     if (n->init) { if ((*idx)-- == 0) return n->init; }
     if (n->test) { if ((*idx)-- == 0) return n->test; }
     if (n->update) { if ((*idx)-- == 0) return n->update; }

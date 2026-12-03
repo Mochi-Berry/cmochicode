@@ -1,0 +1,1 @@
+cmochi: examples/spread_runtime.js -> build/out/spread_runtime_c99.c

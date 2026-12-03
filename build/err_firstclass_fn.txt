@@ -1,0 +1,1 @@
+cmochi: examples/firstclass_fn.js -> build/firstclass_fn.c

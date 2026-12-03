@@ -1,0 +1,4 @@
+forin a:1 b:x newkey:5 other:s 
+keys a,b,newkey,other
+count 4
+plain i i

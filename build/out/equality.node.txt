@@ -1,0 +1,9 @@
+t number string boolean undefined object object object
+strict-num-str false true
+loose-num-str true true
+nullish true false true true
+null-vs-num false false
+bool-num true false true
+str true true true
+obj true false
+dyn true true true true true

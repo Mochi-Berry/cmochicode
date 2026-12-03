@@ -201,10 +201,28 @@ const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,
         CmcType pt = CT_DOUBLE;
         if (pn->kind == N_ASSIGN) pt = class_lit_type(pn->rhs, sn);
         if (pt == CT_UNKNOWN || pt == CT_VOID || pt == CT_DOUBLE) {
-            /* arg that feeds `this.<field> = arg`: use the field's type as the signal */
-            CmcType fp = class_param_type(fn ? fn->body : NULL, sn, nm);
-            if (fp != CT_UNKNOWN) pt = fp;
-        }
+                    /* arg that feeds `this.<field> = arg`: use the field's type as the signal */
+                    CmcType fp = class_param_type(fn ? fn->body : NULL, sn, nm);
+                    if (fp != CT_UNKNOWN) pt = fp;
+                }
+                if ((pt == CT_UNKNOWN || pt == CT_VOID || pt == CT_DOUBLE) && i < 8) {
+                    /* a param whose only use is `super(param)` has no local evidence:
+                     * inherit the base ctor's type for the same slot. */
+                    const char *base = (cls->obj && cls->obj->kind == N_IDENT) ? cls->obj->name : NULL;
+                    if (base) {
+                        for (int bi = 0; bi < em->cl_n; bi++)
+                            if (em->cl_name[bi] && !strcmp(em->cl_name[bi], base) &&
+                                i < em->cl_ctor_np[bi]) {
+                                CmcType bt = em->cl_ctor_pt[bi][i];
+                                if (bt != CT_UNKNOWN && bt != CT_VOID && bt != CT_DOUBLE) pt = bt;
+                                break;
+                            }
+                    }
+                }
+                /* remember for a derived class: this class's slot is em->cl_n, which the
+                 * caller assigns right after the methods are emitted. */
+                if (em->cl_n < 32 && i < 8) { em->cl_ctor_pt[em->cl_n][i] = pt; }
+                if (em->cl_n < 32) em->cl_ctor_np[em->cl_n] = np;
         if (!pr->is_static || i > 0) b_put(&sig, ", ");
         b_putf(&sig, "%s %s", cmc_type_name(pt), nm);
         cmc_env_decl(&em->env, nm, pt, SYM_PARAM);
@@ -278,7 +296,7 @@ void emit_class(Emit *em, CmcNode *n) {
         if (em->cl_name[i] && strcmp(em->cl_name[i], base_cls) == 0) {
             base_shape = em->cl_struct[i]; break;
         }
-    if (base_shape) cmc_shape_copy_fields(sn, base_shape);
+    if (base_shape) cmc_shape_inherit(sn, base_shape);
     /* 3. lift each method; the constructor may have an empty body */
     const char *ctor = NULL;
     for (int i = 0; i < n->nprops; i++) {

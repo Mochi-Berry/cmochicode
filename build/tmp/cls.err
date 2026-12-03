@@ -1,0 +1,13 @@
+newvar: Counter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Counter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Greeter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Box is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Counter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Counter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Greeter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Box is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Counter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Counter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Greeter is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+newvar: Box is_new=1 cs=0000000000000000 cs_type=-1 cs_sn=?
+cmochi: examples/classes.js -> build/tmp/classes.c

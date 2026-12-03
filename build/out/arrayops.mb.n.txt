@@ -1,0 +1,10 @@
+join 1-2-3-4
+includes true
+indexOf 3
+slice [ 2, 3 ]
+reverse [ 3, 2, 1 ]
+find 3
+some true
+every true
+pad 007 700
+fnlen 1

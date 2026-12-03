@@ -1,0 +1,36 @@
+dtype(a) int int
+dtype(b) str str
+dtype(c) bool bool
+dtype(d) float float
+dtype(e) null null
+dtype(f) undef undef
+dtype(3.0) int int
+dtype(3.5) float float
+dtype({}) obj obj
+typeof-mixed number string boolean undefined object
+key literal-string 1 1
+key ident concat undefined undefined
+key hyphen 2 2
+key empty 3 3
+key numeric-string 4 4
+key space 5 5
+key var copy 1 1
+dyn-method hi bob hi bob
+dyn-method-2 42 42
+dyn-string-method HELLO WORLD HELLO WORLD
+dyn-string-method-2 hello world hello world
+undef math u+1 NaN NaN
+undef mul u*2 NaN NaN
+undef sub 5-u NaN NaN
+undef div 5/u NaN NaN
+undef in string u+'x' undefinedx undefinedx
+undef str 'x'+u xundefined xundefined
+null math n+1 null
+u*2 again NaN NaN
+u recov 10 10
+bool sum 2 2
+null cmp null===null true
+undef===undef true
+getter 5 5
+setter 42 42
+dyn prop 42 42

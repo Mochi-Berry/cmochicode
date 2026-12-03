@@ -1,0 +1,1 @@
+cmochi: build/probe/typeof_null.js -> build/out/typeof_null_c99.c

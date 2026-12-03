@@ -1,0 +1,7 @@
+build/out/closure_counter_c99.c: In function 'mk':
+build/out/closure_counter_c99.c:135:15: warning: assignment discards 'volatile' qualifier from pointer target type [-Wdiscarded-qualifiers]
+  135 |     __up_1->c = __cmc_rc_c;
+      |               ^
+build/out/closure_counter_c99.c:139:15: warning: assignment discards 'volatile' qualifier from pointer target type [-Wdiscarded-qualifiers]
+  139 |     __up_2->c = __cmc_rc_c;
+      |               ^

@@ -1,0 +1,25 @@
+arrh: objkind=9 arrn=0000000000119EE8 name=words capn=? capt_n=0 et_before=2 as=00000000001291D0 as_elem=0 as_type=6 o_code=words
+arrh: objkind=9 arrn=000000000011DDF8 name=nums capn=? capt_n=0 et_before=2 as=0000000000129228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=000000000011F468 name=nums capn=? capt_n=0 et_before=2 as=0000000000129228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000120DE8 name=nums capn=? capt_n=0 et_before=2 as=0000000000129228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000122DE8 name=mixed capn=? capt_n=0 et_before=2 as=0000000000129280 as_elem=0 as_type=6 o_code=mixed
+arrh: objkind=9 arrn=0000000000124A58 name=alias capn=? capt_n=0 et_before=2 as=00000000001292D8 as_elem=0 as_type=6 o_code=alias
+arrh: objkind=9 arrn=00000000001260D8 name=nums capn=? capt_n=0 et_before=2 as=0000000000129228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000127748 name=nums capn=? capt_n=0 et_before=2 as=0000000000129228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000119EE8 name=words capn=? capt_n=0 et_before=2 as=0000000000128AF0 as_elem=0 as_type=6 o_code=words
+arrh: objkind=9 arrn=000000000011DDF8 name=nums capn=? capt_n=0 et_before=2 as=0000000000128B48 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=000000000011F468 name=nums capn=? capt_n=0 et_before=2 as=0000000000128B48 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000120DE8 name=nums capn=? capt_n=0 et_before=2 as=0000000000128B48 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000122DE8 name=mixed capn=? capt_n=0 et_before=2 as=0000000000128BA0 as_elem=0 as_type=6 o_code=mixed
+arrh: objkind=9 arrn=0000000000124A58 name=alias capn=? capt_n=0 et_before=2 as=0000000000128BF8 as_elem=0 as_type=6 o_code=alias
+arrh: objkind=9 arrn=00000000001260D8 name=nums capn=? capt_n=0 et_before=2 as=0000000000128B48 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000127748 name=nums capn=? capt_n=0 et_before=2 as=0000000000128B48 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000119EE8 name=words capn=? capt_n=0 et_before=2 as=00000000001541D0 as_elem=0 as_type=6 o_code=words
+arrh: objkind=9 arrn=000000000011DDF8 name=nums capn=? capt_n=0 et_before=2 as=0000000000154228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=000000000011F468 name=nums capn=? capt_n=0 et_before=2 as=0000000000154228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000120DE8 name=nums capn=? capt_n=0 et_before=2 as=0000000000154228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000122DE8 name=mixed capn=? capt_n=0 et_before=2 as=0000000000154280 as_elem=0 as_type=6 o_code=mixed
+arrh: objkind=9 arrn=0000000000124A58 name=alias capn=? capt_n=0 et_before=2 as=00000000001542D8 as_elem=0 as_type=6 o_code=alias
+arrh: objkind=9 arrn=00000000001260D8 name=nums capn=? capt_n=0 et_before=2 as=0000000000154228 as_elem=0 as_type=6 o_code=nums
+arrh: objkind=9 arrn=0000000000127748 name=nums capn=? capt_n=0 et_before=2 as=0000000000154228 as_elem=0 as_type=6 o_code=nums
+cmochi: examples/array_elems.js -> build/tmp/dbg.c

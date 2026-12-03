@@ -284,8 +284,8 @@ int expr_has_side_effect(CmcNode *n) {
     if (expr_has_side_effect(n->obj)) return 1;
     if (expr_has_side_effect(n->prop)) return 1;
     if (expr_has_side_effect(n->lhs)) return 1;
-    if (expr_has_side_effect(n->rhs)) return 1;
-    if (expr_has_side_effect(n->third)) return 1;
+        if (expr_has_side_effect(n->rhs)) return 1;
+        if (expr_has_side_effect(cmc_child(n->third))) return 1;  /* prefix sentinel */
     for (int i = 0; i < n->nargs; i++) if (expr_has_side_effect(n->args[i])) return 1;
     for (int i = 0; i < n->nelems; i++) if (expr_has_side_effect(n->elems[i])) return 1;
     for (int i = 0; i < n->nprops; i++) if (expr_has_side_effect(n->props[i].value)) return 1;
@@ -409,9 +409,16 @@ void cstr_count_pass(Emit *em, CmcNode *n) {
     }
     if (n->kind == N_ASSIGN && n->lhs && n->lhs->kind == N_IDENT)
         cstr_bump(em, n->lhs->name);
-    cstr_count_pass(em, n->obj); cstr_count_pass(em, n->prop);
-    cstr_count_pass(em, n->lhs); cstr_count_pass(em, n->rhs); cstr_count_pass(em, n->third);
-    cstr_count_pass(em, n->body); cstr_count_pass(em, n->init); cstr_count_pass(em, n->test);
+    /* `n->third` is `(CmcNode *)1` on N_UPDATE (the prefix-operator sentinel) and
+         * NULL elsewhere, so only the kinds that genuinely carry a third child may
+         * be walked - dereferencing the sentinel segfaulted the compiler on
+         * `return ++c`. */
+        if (n->kind == N_COND || n->kind == N_TRY || n->kind == N_FOROF ||
+            n->kind == N_FORIN || n->kind == N_CLASS)
+            cstr_count_pass(em, n->third);
+        cstr_count_pass(em, n->obj); cstr_count_pass(em, n->prop);
+        cstr_count_pass(em, n->lhs); cstr_count_pass(em, n->rhs);
+        cstr_count_pass(em, n->body); cstr_count_pass(em, n->init); cstr_count_pass(em, n->test);
     cstr_count_pass(em, n->update); cstr_count_pass(em, n->stmt);
     for (int i = 0; i < n->nargs; i++) cstr_count_pass(em, n->args[i]);
     for (int i = 0; i < n->nelems; i++) cstr_count_pass(em, n->elems[i]);
@@ -484,7 +491,8 @@ void collect_cstr(Emit *em, CmcNode *n) {
         if (v) cstr_set(em, n->lhs->name, v);
     }
     collect_cstr(em, n->obj); collect_cstr(em, n->prop);
-    collect_cstr(em, n->lhs); collect_cstr(em, n->rhs); collect_cstr(em, n->third);
+        collect_cstr(em, n->lhs); collect_cstr(em, n->rhs);
+        collect_cstr(em, cmc_child(n->third));   /* N_UPDATE prefix sentinel: not a child */
     collect_cstr(em, n->body); collect_cstr(em, n->init); collect_cstr(em, n->test);
     collect_cstr(em, n->update); collect_cstr(em, n->stmt);
     for (int i = 0; i < n->nargs; i++) collect_cstr(em, n->args[i]);

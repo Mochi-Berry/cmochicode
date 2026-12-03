@@ -1,0 +1,9 @@
+add3 NaN
+spread1 NaN
+undef NaN
+null 3
+undef-print undefined
+null-print null
+void0 undefined
+falsy f f
+cmp true false false

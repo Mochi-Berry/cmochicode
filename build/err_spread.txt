@@ -1,0 +1,1 @@
+cmochi: examples/spread.js -> build/spread.c

@@ -1,0 +1,10 @@
+var o = { a: 1, b: "x" };
+o["newkey"] = 5;
+o["other"] = "s";
+var out = "";
+for (var k in o) out += k + ":" + o[k] + " ";
+console.log("keys", out);
+var p = { i: 1 };
+var u = "";
+for (var k in p) u += k;
+console.log("plain", u);

@@ -1,0 +1,9 @@
+Hello Berry!
+len 12
+upper MOCHI
+lower berry
+idx 6
+sub hello
+char b
+tpl value=Berry, len=12
+trim padded

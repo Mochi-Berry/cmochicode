@@ -1,0 +1,9 @@
+read 1
+readstr hi
+readbool true
+still-a 1
+write2 99
+unknown undefined
+still-a2 99
+static 99 hi
+incr 101

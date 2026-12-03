@@ -1,0 +1,4 @@
+build/out/closure_c99.c: In function 'make_counter':
+build/out/closure_c99.c:168:19: warning: assignment discards 'volatile' qualifier from pointer target type [-Wdiscarded-qualifiers]
+  168 |     __up_0->count = __cmc_rc_count;
+      |                   ^

@@ -23,7 +23,7 @@ static void decl_topvar_global(Emit *em, const char *name, const char **seen, in
         tn = cmc_arena_strndup(em->ctx->arena, sb.s, strlen(sb.s));
         free(sb.s);
     }
-    b_putf(&em->fn_extra, "static %s %s;\n", tn, name);
+    b_putf(&em->fn_extra, "static %s %s;\n", tn, cmc_c_ident(name));
 }
 
 static void decl_topvar_globals(Emit *em, CmcNode **body, int n) {
@@ -45,10 +45,12 @@ static void decl_topvar_globals(Emit *em, CmcNode **body, int n) {
                     if (v && v->kind == N_IDENT) decl_topvar_global(em, v->name, seen, &ns);
                 }
             } else if (t->kind == N_DESTRUCT_ARR) {
-                for (int k = 0; k < t->nelems; k++)
-                    if (t->elems[k] && t->elems[k]->kind == N_IDENT)
-                        decl_topvar_global(em, t->elems[k]->name, seen, &ns);
-            }
+                            for (int k = 0; k < t->nelems; k++) {
+                                CmcNode *v = t->elems[k];
+                                if (v && v->kind == N_ASSIGN) v = v->lhs;   /* `[a = 7]` default */
+                                if (v && v->kind == N_IDENT) decl_topvar_global(em, v->name, seen, &ns);
+                            }
+                        }
         }
     }
 }
@@ -81,7 +83,16 @@ static void decl_topvar_names(Emit *em, CmcNode *nd) {
                                             d->rhs->obj->name, (void*)cs, cs ? cs->type : -1,
                                             (cs && cs->struct_name) ? cs->struct_name : "?");
                                 if (cs && cs->struct_name) { t = CT_OBJ; sn = cs->struct_name; }
-                                else t = cmc_type_of(em->ctx, &em->env, d->rhs);
+                                                                else {
+                                                                    /* builtin constructors produce a boxed runtime
+                                                                     * value (Map/Set/Error/...), never a plain double */
+                                                                    static const char *boxed_new[] = {"Map","Set","ArrayBuffer",
+                                                                        "Uint8Array","Proxy","Error","Function",NULL};
+                                                                    t = CT_MOCHI_VAL; sn = NULL;
+                                                                    for (int bi = 0; boxed_new[bi]; bi++)
+                                                                        if (!strcmp(d->rhs->obj->name, boxed_new[bi])) { t = CT_MOCHI_VAL; break; }
+                                                                    if (t != CT_MOCHI_VAL) t = cmc_type_of(em->ctx, &em->env, d->rhs);
+                                                                }
             } else if (d->rhs && d->rhs->kind == N_OBJ) {
                 t = CT_OBJ; sn = cmc_register_shape(em->ctx->arena, d->rhs);
             } else if (d->rhs) {
@@ -105,14 +116,15 @@ static void decl_topvar_names(Emit *em, CmcNode *nd) {
                 }
             }
         } else if (target->kind == N_DESTRUCT_ARR) {
-            for (int j = 0; j < target->nelems; j++) {
-                CmcNode *v = target->elems[j];
-                if (v && v->kind == N_IDENT && v->name) {
-                    CmcSym *g = cmc_env_decl(&em->env, v->name, CT_MOCHI_VAL, SYM_GLOBAL);
-                    g->storage_type = CT_MOCHI_VAL;
+                    for (int j = 0; j < target->nelems; j++) {
+                        CmcNode *v = target->elems[j];
+                        if (v && v->kind == N_ASSIGN) v = v->lhs;   /* `[a = 7]` default */
+                        if (v && v->kind == N_IDENT && v->name) {
+                            CmcSym *g = cmc_env_decl(&em->env, v->name, CT_MOCHI_VAL, SYM_GLOBAL);
+                            g->storage_type = CT_MOCHI_VAL;
+                        }
+                    }
                 }
-            }
-        }
 
     }
 }
@@ -262,6 +274,7 @@ char *cmc_emit(CmcCtx *ctx, CmcNode *program) {
     /* pass 2 (real): the shapes are final; emit the actual program. */
     Emit em;
     memset(&em, 0, sizeof(em));
+    em.pending_lbl = -1;
     em.ctx = ctx;
     cmc_env_init(&em.env, ctx->arena);
     b_init(&em.out);

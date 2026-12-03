@@ -1,0 +1,1 @@
+cmochi: examples/dynamic_ops.js -> build/dynamic_ops.c

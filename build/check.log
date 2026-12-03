@@ -1,0 +1,74 @@
+== array_api ==
+cmochi: examples/array_api.js -> build/array_api.c
+== array_elems ==
+cmochi: examples/array_elems.js -> build/array_elems.c
+== arrayops ==
+cmochi: examples/arrayops.js -> build/arrayops.c
+== arrays ==
+cmochi: examples/arrays.js -> build/arrays.c
+== classes ==
+cmochi: examples/classes.js -> build/classes.c
+== closure ==
+cmochi: examples/closure.js -> build/closure.c
+== control ==
+cmochi: examples/control.js -> build/control.c
+== dynamic_key ==
+cmochi: examples/dynamic_key.js -> build/dynamic_key.c
+== dynamic_map ==
+cmochi: examples/dynamic_map.js -> build/dynamic_map.c
+== dynamic_ops ==
+cmochi: examples/dynamic_ops.js -> build/dynamic_ops.c
+== dynamic_stress ==
+cmochi: examples/dynamic_stress.js -> build/dynamic_stress.c
+build/dynamic_stress.c: In function 'CmcStruct_7_get':
+build/dynamic_stress.c:168:59: warning: passing argument 1 of '__cmc_Box_1' discards 'const' qualifier from pointer target type [-Wdiscarded-qualifiers]
+  168 |     if (!strcmp(k, "value")) return mochi_num(__cmc_Box_1(o));
+      |                                                           ^
+build/dynamic_stress.c:88:48: note: expected 'struct CmcStruct_7 *' but argument is of type 'const struct CmcStruct_7 *'
+   88 |     static int __cmc_Box_1(struct CmcStruct_7 *this_) {
+      |                            ~~~~~~~~~~~~~~~~~~~~^~~~~
+== dynamic_typing ==
+cmochi: examples/dynamic_typing.js -> build/dynamic_typing.c
+== ecma_arrays ==
+cmochi: examples/ecma_arrays.js -> build/ecma_arrays.c
+== ecma2020 ==
+cmochi: examples/ecma2020.js -> build/ecma2020.c
+== enumeration ==
+cmochi: examples/enumeration.js -> build/enumeration.c
+== equality ==
+cmochi: examples/equality.js -> build/equality.c
+== exception ==
+cmochi: examples/exception.js -> build/exception.c
+== fib ==
+cmochi: examples/fib.js -> build/fib.c
+== firstclass_fn ==
+cmochi: examples/firstclass_fn.js -> build/firstclass_fn.c
+== forin ==
+cmochi: examples/forin.js -> build/forin.c
+== hello ==
+cmochi: examples/hello.js -> build/hello.c
+== json_stringify ==
+cmochi: examples/json_stringify.js -> build/json_stringify.c
+== math ==
+cmochi: examples/math.js -> build/math.c
+== methods ==
+cmochi: examples/methods.js -> build/methods.c
+== missing_args ==
+cmochi: examples/missing_args.js -> build/missing_args.c
+== nested_dynamic ==
+cmochi: examples/nested_dynamic.js -> build/nested_dynamic.c
+== object_api ==
+cmochi: examples/object_api.js -> build/object_api.c
+== objects ==
+cmochi: examples/objects.js -> build/objects.c
+== restparams ==
+cmochi: examples/restparams.js -> build/restparams.c
+== spread ==
+cmochi: examples/spread.js -> build/spread.c
+== spread_runtime ==
+cmochi: examples/spread_runtime.js -> build/spread_runtime.c
+== string_api ==
+cmochi: examples/string_api.js -> build/string_api.c
+== strings ==
+cmochi: examples/strings.js -> build/strings.c
+OK: all examples transpiled + compiled.

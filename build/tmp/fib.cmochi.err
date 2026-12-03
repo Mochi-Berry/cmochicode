@@ -1,0 +1,1 @@
+cmochi: examples/fib.js -> build/out/fib_c99.c

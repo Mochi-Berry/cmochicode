@@ -112,6 +112,7 @@ static CmcToken tok(CmcTokKind k, CmcLexer *lx, size_t start, int line, int col)
     t.text.len = lx->pos - start;
     t.num = 0; t.bigint = 0;
     t.line = line; t.col = col;
+    t.is_regex = 0; t.regex_flags = NULL;
     return t;
 }
 
@@ -220,6 +221,20 @@ static CmcToken lex_regex(CmcLexer *lx, size_t start, int line, int col) {
     }
     CmcToken t = tok(TK_STR, lx, start, line, col);
     t.text.ptr = body; t.text.len = blen;
+    /* capture flags (g / i / m / u / y / s) — needed by the regex API */
+    if (peek(lx) == '/') {
+        advance(lx);
+        size_t fstart = lx->pos;
+        while (is_ident_char(peek(lx))) advance(lx); /* flags */
+        size_t flen = lx->pos - fstart;
+        if (flen > 0) {
+            char *f = (char *)cmc_arena_alloc(lx->arena, flen + 1);
+            memcpy(f, lx->src + fstart, flen);
+            f[flen] = 0;
+            t.regex_flags = f;
+        }
+    }
+    t.is_regex = 1;
     return t;
 }
 

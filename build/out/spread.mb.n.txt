@@ -1,0 +1,4 @@
+sum 6
+m 1 2 hi
+n2 1 hi
+merged 9 z true

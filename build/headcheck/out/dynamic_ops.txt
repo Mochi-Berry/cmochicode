@@ -1,0 +1,6 @@
+spread 0 1 2
+static 1 undefined
+reassign 9
+map-add 3
+map-del undefined
+missing undefined

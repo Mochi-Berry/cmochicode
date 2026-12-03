@@ -1,0 +1,10 @@
+str-map [ 'a!', 'b!', 'c!' ]
+str-join a-b-c
+str-each 3
+int-map [ 3, 6, 9 ]
+int-sum 6
+int-big [ 1000000, 2000000, 3000000 ]
+dbl-map [ 2, 3 ]
+alias-map [ 'a?', 'b?', 'c?' ]
+alias-filter [ 2, 3 ]
+alias-some true

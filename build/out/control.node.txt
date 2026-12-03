@@ -1,0 +1,4 @@
+for sum 10
+while cnt 7
+day Tuesday
+grade B

@@ -1,0 +1,9 @@
+run
+frame 2
+print cmi_log
+print cmi_log->len
+print cmi_log->items[0]
+print cmi_log->items[1]
+print cmi_log->items[2]
+print cmi_log->items[3]
+quit

@@ -1,0 +1,19 @@
+push/pop 3-1-2
+shift 1-2
+unshift 0-1-2
+splice removed 1-2 kept 0-7-8
+slice 7-8 0
+concat 0-7-8-5-6
+sort 0-7-8
+fill 0-0-0
+at 8 0 undefined
+lastIndexOf 1
+indexOf 2 includes false
+flat 1-2-3-4
+entries 3 0:0 1:7
+entries obj 2 y:2
+from 0-7-8
+isArray true false true
+map/filter 14-16
+reduce 15
+reverse 8-7-0

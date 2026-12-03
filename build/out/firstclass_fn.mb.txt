@@ -1,0 +1,9 @@
+direct 5
+via var 9
+fnlen 2
+via arr 13
+print [Function: add]
+maker 11
+arrow 42
+arrow boxed [Function: twice]
+higher 10 112

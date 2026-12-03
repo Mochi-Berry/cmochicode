@@ -1,0 +1,4 @@
+{ x: 4, y: 4, label: 'P' }
+x 4 y 4
+{ name: 'Nonamey', age: 30, active: true }
+destructured 4 4

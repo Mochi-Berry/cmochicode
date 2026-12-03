@@ -1,0 +1,11 @@
+var a = [3, 1, 2];
+a.push(4); a.pop();
+a.shift();
+console.log("a1", a.join(","), a.length);
+a.unshift(0);
+console.log("a2", a.join(","));
+a.splice(1, 2);
+console.log("a3", a.join(","));
+console.log("has", a.includes(1), a.indexOf(2), a.find(x => x > 1));
+console.log("slice", a.slice(1).join(","), a.concat([9]).join(","));
+console.log("sort", a.sort().join(","), a.reverse().join(","));

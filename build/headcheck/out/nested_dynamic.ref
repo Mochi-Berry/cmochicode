@@ -1,0 +1,4 @@
+nested { inner: { x: 1, y: 's' }, list: [ 1, 2 ] }
+deep 1 s
+arith 6 10 2
+read 5 1

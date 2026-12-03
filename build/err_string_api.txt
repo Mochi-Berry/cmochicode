@@ -1,0 +1,1 @@
+cmochi: examples/string_api.js -> build/string_api.c

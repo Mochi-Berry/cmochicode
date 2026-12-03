@@ -1,0 +1,12 @@
+var o = { a: 1, b: "hi", c: true };
+var k = "a";
+console.log("read", o[k]);
+k = "b";
+console.log("readstr", o[k]);
+k = "c";
+console.log("readbool", o[k]);
+o[k] = 42;
+console.log("write", o.a);
+k = "a";
+o[k] = 99;
+console.log("write2", o.a);

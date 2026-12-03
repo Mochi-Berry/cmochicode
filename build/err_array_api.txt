@@ -1,0 +1,1 @@
+cmochi: examples/array_api.js -> build/array_api.c

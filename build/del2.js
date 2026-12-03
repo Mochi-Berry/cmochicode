@@ -1,0 +1,14 @@
+var o = { a: 1, b: 2 };
+delete o.b;
+console.log("static", o.a, o.b);
+var k = "c";
+o[k] = 3;
+console.log("map-add", o[k]);
+delete o[k];
+console.log("map-del", o[k]);
+delete o["zzz"];
+console.log("never-existed", o.zzz);
+var s = { t: "x" };
+delete s.t;
+s.t = "again";
+console.log("re-add", s.t);

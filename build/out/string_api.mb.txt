@@ -1,0 +1,20 @@
+case MOCHIBERRY mochiberry
+slice Berry Berry
+substr Mochi substring Berry
+trim pad|
+pad 005 900
+repeat ababab
+split 3 one three
+split limit one|two
+join one + two + three
+search 5 0 true
+starts true true
+char M code 77 y
+replace a+b-c
+replaceAll a+b+c
+concat xyz
+chain TEST
+berry
+0: ....id
+1: ..name
+2: .value

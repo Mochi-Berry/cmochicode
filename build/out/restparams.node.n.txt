@@ -1,0 +1,5 @@
+rest 2
+sum 10
+arrow-rest 7
+mixed 13
+destr-default 1 99

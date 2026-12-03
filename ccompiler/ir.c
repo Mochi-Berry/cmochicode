@@ -29,6 +29,60 @@ void cmc_env_pop(CmcEnv *env) {
     if (env->stack && env->stack->up) env->stack = env->stack->up;
 }
 
+/* A JS global must not shadow a C library symbol: a top-level `let log = []`
+ * would redeclare libm's `log()` and fail to compile. Globals therefore get
+ * a prefix when their name is taken by libc/libm/malloc. The C function a JS
+ * function lowers to is named `__shim_<name>`, so only file-scope storage is
+ * affected. */
+const char *cmc_c_ident(const char *name) {
+    static const char *taken[] = {
+        "abs","acos","acosf","acosh","asctime","asinh","atan","atan2","atanh",
+        "calloc","ceil","ceilf","clock","clock_gettime","cos","cosh","coshf",
+        "difftime","div","div_t","dprintf","dtoa",
+        "exit","exp","expf","expm1","fabs","fclose","fdopen","feof","ferror",
+        "fgets","fileno","filbuf","floor","floorf","fmod","fpurge","fprintf",
+        "fputc","fputs","free","freopen","fscanf","fsync","ftell","ftruncate",
+        "ftime","fwidth",
+        "getopt","gettimeofday","gamma","gmtime","hypot","hypotf",
+        "ilogb","index","infinity","isalnum","isalpha","isatty","isblank",
+        "iscntrl","isdigit","isfinite","isgraph","isinf","islower","isnan",
+        "isnormal","isprint","ispunct","isspace","isupper","isxdigit",
+        "j0","j1",
+        "lgamma","localeconv","localtime","log","log10","log1p","log2","logb",
+        "longjmp","lrint","lround","malloc","mbrtowc","memchr","memcmp",
+        "memcpy","memcmpeq","memmem","memmove","memset","mktime","modf",
+        "nextafter","nfscanf","nrand48",
+        "offsetof","open","openat","perror","popen","pow","powf","printf",
+        "puts","putc","putchar","putenv","putc_unlocked","qsort","qsort_r",
+        "rand","rand_r","read","realloc","remove","rename","replacements",
+        "rewind","round","roundf","scalb","scanf","sdot","setjmp","setlocale",
+        "setvbuf","signbit","sincos","sin","sinf","sinh","sinhf","snprintf",
+        "sprintf","sqrt","sqrtf","srand","srand48","stat","strcat","strchr",
+        "strcmp","strcoll","strcpy","strcspn","strdup","strdupa","strerror",
+        "strlen","strlcpy","strmatch","strncasecmp","strncat","strncmp",
+        "strncpy","strnlen","strpbrk","strftime","strsignal","strspn","strstr",
+        "strtok","strtok_r","strtod","strtof","strtol","strtold",
+        "strtoul","strtoull","strverscmp","strxfrm","strsep","strchrnul",
+        "swab","syscall","sysconf","system","tan","tanf","tanh","tanhf",
+        "tcdrain","tell","time","timegm","timezone","times","tolower",
+        "toupper","towctrans","trunc","truncate","ttyname",
+        "ucontext","unlink","ungetc","valloc","vfprintf","vprintf","vsnprintf",
+        "vsprintf","wcscat","wcschr","wcsncmp","wcsncpy","wcsstr","wcsxfrm",
+        "wctob","wctomb","wctou","wctrans","wcwidth","y0","y1","y0f","y1f",
+        NULL};
+    if (!name) return name;
+    for (int i = 0; taken[i]; i++)
+            if (!strcmp(taken[i], name)) {
+                size_t n = strlen(name);
+                char *buf = (char *)malloc(n + 6);   /* leaked: compiler is short-lived */
+                if (!buf) return name;
+                memcpy(buf, "cmi_", 4);
+                memcpy(buf + 4, name, n + 1);
+                return buf;
+            }
+        return name;
+}
+
 CmcSym *cmc_env_decl(CmcEnv *env, const char *name, CmcType type, CmcSymKind kind) {
     CmcScope *s = &env->stack->scope;
     if (s->n == s->cap) {
@@ -39,7 +93,10 @@ CmcSym *cmc_env_decl(CmcEnv *env, const char *name, CmcType type, CmcSymKind kin
     CmcSym *sym = &s->syms[s->n++];
     memset(sym, 0, sizeof(*sym));
     sym->name = name;
-    sym->cname = name;
+        /* file-scope symbols get the collision-safe C name; a block-scope local
+         * may legally shadow libc inside its own function, so it keeps the plain
+         * JS name (which is also what every local lookup expects). */
+        sym->cname = (kind == SYM_GLOBAL) ? cmc_c_ident(name) : name;
     sym->type = type;
     sym->kind = kind;
     return sym;
@@ -550,6 +607,36 @@ void cmc_shape_copy_fields(const char *dst, const char *src) {
     for (int j = 0; j < g_shapes.shapes[si].nfields; j++)
         cmc_shape_add_field(dst, g_shapes.shapes[si].field_names[j],
                             g_shapes.shapes[si].field_types[j]);
+}
+
+/* Inherit: rebuild `dst` as the base's fields FIRST followed by the derived's
+   own new fields. A derived class's struct MUST start with the base's fields,
+   because C gives no upcast: super()/super.method() reach the base state by
+   casting this_ to `struct Base *`, which only lands on the same storage when
+   the base fields are the first members. (Appending the base fields, the
+   previous behaviour, made that cast read the derived's own fields.) */
+void cmc_shape_inherit(const char *dst, const char *src) {
+    CmcShape *d = NULL, *s = NULL;
+    for (int i = 0; i < g_shapes.n; i++) {
+        if (!s && strcmp(g_shapes.shapes[i].name, src) == 0) s = &g_shapes.shapes[i];
+        if (!d && strcmp(g_shapes.shapes[i].name, dst) == 0) d = &g_shapes.shapes[i];
+    }
+    if (!d || !s) return;
+    const char *nm[32]; CmcType ty[32]; const char *sh[32];
+    int n = 0;
+    for (int j = 0; j < s->nfields && n < 32; j++) {
+        nm[n] = s->field_names[j]; ty[n] = s->field_types[j]; sh[n] = s->field_shapes[j]; n++;
+    }
+    for (int j = 0; j < d->nfields && n < 32; j++) {
+        int dup = 0;
+        for (int k = 0; k < s->nfields; k++)
+            if (strcmp(s->field_names[k], d->field_names[j]) == 0) { dup = 1; break; }
+        if (!dup) { nm[n] = d->field_names[j]; ty[n] = d->field_types[j]; sh[n] = d->field_shapes[j]; n++; }
+    }
+    for (int j = 0; j < n; j++) {
+        d->field_names[j] = nm[j]; d->field_types[j] = ty[j]; d->field_shapes[j] = sh[j];
+    }
+    d->nfields = n;
 }
 
 /* Reorder a shape's fields to match JS property insertion order (spread

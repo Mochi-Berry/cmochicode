@@ -1,0 +1,12 @@
+count ||= 42
+name ??= anon
+sep 1000000 65535
+includes true
+startsWith true
+endsWith true
+slice Berry
+replace Hi Berry
+split [ 'Hello', 'Berry' ]
+indexOf 6
+default 16
+optional catch ok x

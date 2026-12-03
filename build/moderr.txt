@@ -1,0 +1,5 @@
+[poke] init_module name=E:/sevm/native/mochinode_poke.dll missing=none
+[poke] module 0000000000793410 registered with 2 exports
+TypeError: not a function
+    at <anonymous> (mochi_modules/test_native.mjs:26:52)
+

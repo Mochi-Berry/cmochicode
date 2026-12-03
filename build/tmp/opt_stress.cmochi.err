@@ -1,0 +1,1 @@
+cmochi: examples/opt_stress.js -> build/out/opt_stress_c99.c

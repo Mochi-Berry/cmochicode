@@ -1,0 +1,6 @@
+in-static true
+in-map true
+in-missing false
+keys a,b,newkey
+values 1,x,5
+assign 1 1 x 5

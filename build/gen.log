@@ -1,0 +1,40 @@
+DBG fv pre __cmc_fn_0 nfv=24 i=20
+DBG fv post __cmc_fn_0 ncap=2 i=1
+DBG fv pre __cmc_fn_4 nfv=8 i=6
+DBG fv post __cmc_fn_4 ncap=3 i=2
+DBG fv pre __cmc_fn_6 nfv=8 i=4
+DBG fv post __cmc_fn_6 ncap=1 i=0
+DBG fv pre __cmc_fn_14 nfv=6 i=5
+DBG fv post __cmc_fn_14 ncap=1 i=0
+DBG fv pre __cmc_fn_15 nfv=14 i=13
+DBG fv post __cmc_fn_15 ncap=1 i=0
+DBG fv pre __cmc_fn_17 nfv=7 i=6
+DBG fv post __cmc_fn_17 ncap=1 i=0
+cmochi: warning: Object.assign needs two shaped objects
+DBG fv pre __cmc_fn_0 nfv=24 i=20
+DBG fv post __cmc_fn_0 ncap=2 i=1
+DBG fv pre __cmc_fn_4 nfv=8 i=6
+DBG fv post __cmc_fn_4 ncap=3 i=2
+DBG fv pre __cmc_fn_6 nfv=8 i=4
+DBG fv post __cmc_fn_6 ncap=1 i=0
+DBG fv pre __cmc_fn_14 nfv=6 i=5
+DBG fv post __cmc_fn_14 ncap=1 i=0
+DBG fv pre __cmc_fn_15 nfv=14 i=13
+DBG fv post __cmc_fn_15 ncap=1 i=0
+DBG fv pre __cmc_fn_17 nfv=7 i=6
+DBG fv post __cmc_fn_17 ncap=1 i=0
+cmochi: warning: Object.assign needs two shaped objects
+DBG fv pre __cmc_fn_0 nfv=24 i=20
+DBG fv post __cmc_fn_0 ncap=2 i=1
+DBG fv pre __cmc_fn_4 nfv=8 i=6
+DBG fv post __cmc_fn_4 ncap=3 i=2
+DBG fv pre __cmc_fn_6 nfv=8 i=4
+DBG fv post __cmc_fn_6 ncap=1 i=0
+DBG fv pre __cmc_fn_14 nfv=6 i=5
+DBG fv post __cmc_fn_14 ncap=1 i=0
+DBG fv pre __cmc_fn_15 nfv=14 i=13
+DBG fv post __cmc_fn_15 ncap=1 i=0
+DBG fv pre __cmc_fn_17 nfv=7 i=6
+DBG fv post __cmc_fn_17 ncap=1 i=0
+cmochi: warning: Object.assign needs two shaped objects
+cmochi: src/codegen/expr.js -> build/expr.c

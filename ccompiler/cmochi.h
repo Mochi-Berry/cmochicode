@@ -90,6 +90,8 @@ typedef struct {
     double     num;        /* numeric value (TK_NUM)                    */
     int64_t    bigint;     /* bigint value (TK_BIGINT)                  */
     int        line, col;
+    int        is_regex;   /* TK_STR was a `/.../ ` regex literal */
+    const char *regex_flags; /* regex flags (arena copy) */
 } CmcToken;
 
 typedef struct {
@@ -123,6 +125,12 @@ typedef enum {
 } CmcNodeKind;
 
 typedef struct CmcNode CmcNode;
+/* N_UPDATE marks a prefix ++/-- by stashing `(CmcNode *)1` in `third`.
+   Every kind-agnostic child walker must treat that sentinel as "no child":
+   walking it dereferences address 1 and crashes the compiler. */
+static inline CmcNode *cmc_child(CmcNode *n) {
+    return (n && (void *)n != (void *)1) ? n : NULL;
+}
 typedef struct CmcProp CmcProp;
 
 struct CmcNode {
@@ -161,6 +169,9 @@ struct CmcNode {
     CmcNode    *body;        /* expression or block */
     int         is_async, is_expr_body, is_generator;
     int         is_rest;       /* rest param (...args) -> collects remaining args */
+    int         is_regex;      /* N_STR: a `/.../ ` regex literal */
+    int         is_method;     /* N_ARROW lowered from `{ m(){} }`: dynamic `this` */
+    const char *regex_flags;   /* regex flags: "g", "i", "gi", ... (arena) */
     int         is_new;        /* `new Ctor(...)` call */
     int         is_spread;     /* call arg = `...expr` (spread of an array value) */
     /* function declaration */
@@ -211,6 +222,7 @@ int         cmc_ffi_parse_type(const char *type, CmcType *out);
 /* Shape registry: object literals -> concrete C structs. */
 const char *cmc_register_shape(CmcArena *arena, CmcNode *obj);
 void cmc_shape_copy_fields(const char *dst, const char *src);
+void cmc_shape_inherit(const char *dst, const char *src);   /* base fields FIRST */
 const char *cmc_field_ident(const char *key);
 const char *cmc_struct_field_type(const char *struct_name, const char *field);
 const char *cmc_struct_field_type_n(const char *struct_name, int idx);
@@ -308,6 +320,8 @@ typedef struct {
 void    cmc_env_init(CmcEnv *env, CmcArena *arena);
 void    cmc_env_push(CmcEnv *env, CmcArena *arena);
 void    cmc_env_pop(CmcEnv *env);
+/* mangled C name for a file-scope JS identifier that would shadow libc/libm */
+const char *cmc_c_ident(const char *name);
 CmcSym *cmc_env_decl(CmcEnv *env, const char *name, CmcType type, CmcSymKind kind);
 CmcSym *cmc_env_lookup(CmcEnv *env, const char *name);
 const char *cmc_cname(CmcEnv *env, const char *name);

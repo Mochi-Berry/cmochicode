@@ -1,0 +1,18 @@
+var t = (5 > 3) ? "ya" : "ngg";
+console.log("ternary", t);
+var d1 = { a: 1, b: 2 };
+var { a, b: bb } = d1;
+console.log("destr", a, bb);
+var dv = { a: 1 };
+var { a: aa, z: zz = 99 } = dv;
+console.log("defd", aa, zz);
+console.log("rest", pick(1, 2, 3));
+console.log("floor", Math.floor(3.9));
+console.log("int", parseInt("42x"));
+console.log("join", [1, 2].join("-"));
+console.log("find", [1, 2, 3].find(x => x > 1));
+console.log("some", [1, 2, 3].some(x => x > 1));
+console.log("every", [1, 2, 3].every(x => x > 0));
+console.log("slice", [1, 2, 3, 4].slice(1, 3));
+console.log("reverse", [1, 2, 3].reverse());
+console.log("sort", [3, 1, 2].sort());

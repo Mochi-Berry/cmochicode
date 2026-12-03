@@ -1,0 +1,1 @@
+cmochi: examples/opt_probe.js -> build/opt_probe.c

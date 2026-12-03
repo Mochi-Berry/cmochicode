@@ -1,0 +1,1 @@
+cmochi: examples/forin.js -> build/forin.c

@@ -1,0 +1,99 @@
+  windres: mochiberryc.ico -> build/icon.o
+ccompiler/main.c: In function 'main':
+ccompiler/main.c:145:82: warning: operation on 'i' may be undefined [-Wsequence-point]
+  145 |         else if (strcmp(argv[i], "--alias") == 0 && i + 1 < argc) argv[i] = argv[++i];
+      |                                                                                  ^~~
+ccompiler/lex.c: In function 'lex_template':
+ccompiler/lex.c:228:51: warning: unused parameter 'start' [-Wunused-parameter]
+  228 | static CmcToken lex_template(CmcLexer *lx, size_t start, int line, int col) {
+      |                                            ~~~~~~~^~~~~
+ccompiler/parse.c: In function 'parse_for':
+ccompiler/parse.c:764:43: warning: implicit conversion from 'CmcTokKind' to 'CmcNodeKind' [-Wenum-conversion]
+  764 |         n->init = parse_var_decl(p, p->cur.kind);
+      |                                     ~~~~~~^~~~~
+ccompiler/parse.c: In function 'parse_export_stmt':
+ccompiler/parse.c:893:43: warning: implicit conversion from 'CmcTokKind' to 'CmcNodeKind' [-Wenum-conversion]
+  893 |         n->stmt = parse_var_decl(p, p->cur.kind);
+      |                                     ~~~~~~^~~~~
+ccompiler/parse.c: In function 'parse_stmt':
+ccompiler/parse.c:928:44: warning: implicit conversion from 'CmcTokKind' to 'CmcNodeKind' [-Wenum-conversion]
+  928 |             CmcNode *n = parse_var_decl(p, k);
+      |                                            ^
+ccompiler/parse.c:982:42: warning: suggest braces around empty body in an 'if' statement [-Wempty-body]
+  982 |                 if (!accept(p, TK_SEMI)) ;
+      |                                          ^
+ccompiler/parse.c: At top level:
+ccompiler/parse.c:156:17: warning: 'parse_arrow_params' defined but not used [-Wunused-function]
+  156 | static CmcNode *parse_arrow_params(Parser *p) {
+      |                 ^~~~~~~~~~~~~~~~~~
+ccompiler/parse.c:47:12: warning: 'peek_word' defined but not used [-Wunused-function]
+   47 | static int peek_word(Parser *p, const char *w) {
+      |            ^~~~~~~~~
+ccompiler/emit.c: In function 'decl_topvar_names':
+ccompiler/emit.c:81:91: warning: operand of '?:' changes signedness from 'int' to 'CmcType' due to unsignedness of other operand [-Wsign-compare]
+   81 |                                             d->rhs->obj->name, (void*)cs, cs ? cs->type : -1,
+      |                                                                                           ^~
+ccompiler/emit.c: In function 'emit_pass':
+ccompiler/emit.c:130:33: warning: argument 1 range [18446744056529682432, 18446744073709551608] exceeds maximum object size 9223372036854775807 [-Walloc-size-larger-than=]
+  130 |     CmcNode **fns = (CmcNode **)malloc(sizeof(CmcNode *) * (program->nstmts ? program->nstmts : 1));
+      |                                 ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from ccompiler/cmochi.h:24,
+                 from ccompiler/emit_internal.h:7,
+                 from ccompiler/emit.c:4:
+C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.MCF.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/x86_64-w64-mingw32/include/stdlib.h:538:17: note: in a call to allocation function 'malloc' declared here
+  538 |   void *__cdecl malloc(size_t _Size);
+      |                 ^~~~~~
+ccompiler/emit.c:131:37: warning: argument 1 range [18446744056529682432, 18446744073709551608] exceeds maximum object size 9223372036854775807 [-Walloc-size-larger-than=]
+  131 |     CmcNode **classes = (CmcNode **)malloc(sizeof(CmcNode *) * (program->nstmts ? program->nstmts : 1));
+      |                                     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.MCF.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/x86_64-w64-mingw32/include/stdlib.h:538:17: note: in a call to allocation function 'malloc' declared here
+  538 |   void *__cdecl malloc(size_t _Size);
+      |                 ^~~~~~
+ccompiler/emit.c:132:39: warning: argument 1 range [18446744056529682432, 18446744073709551608] exceeds maximum object size 9223372036854775807 [-Walloc-size-larger-than=]
+  132 |     CmcNode **main_body = (CmcNode **)malloc(sizeof(CmcNode *) * (program->nstmts ? program->nstmts : 1));
+      |                                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.MCF.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/x86_64-w64-mingw32/include/stdlib.h:538:17: note: in a call to allocation function 'malloc' declared here
+  538 |   void *__cdecl malloc(size_t _Size);
+      |                 ^~~~~~
+ccompiler/emit_helpers.c: In function 'co_num':
+ccompiler/emit_helpers.c:106:19: warning: unused parameter 'em' [-Wunused-parameter]
+  106 | void co_num(Emit *em, Buf *b, EStr e) {
+      |             ~~~~~~^~
+ccompiler/emit_helpers.c: In function 'co_str':
+ccompiler/emit_helpers.c:121:19: warning: unused parameter 'em' [-Wunused-parameter]
+  121 | void co_str(Emit *em, Buf *b, EStr e) {
+      |             ~~~~~~^~
+ccompiler/emit_helpers.c: In function 'co_bool':
+ccompiler/emit_helpers.c:131:20: warning: unused parameter 'em' [-Wunused-parameter]
+  131 | void co_bool(Emit *em, Buf *b, EStr e) {
+      |              ~~~~~~^~
+ccompiler/emit_helpers.c: In function 'member_base':
+ccompiler/emit_helpers.c:157:24: warning: unused parameter 'em' [-Wunused-parameter]
+  157 | void member_base(Emit *em, Buf *b, EStr o) {
+      |                  ~~~~~~^~
+ccompiler/emit_expr.c: In function 'emit_literal':
+ccompiler/emit_expr.c:23:25: warning: unused parameter 'em' [-Wunused-parameter]
+   23 | EStr emit_literal(Emit *em, CmcNode *n) {
+      |                   ~~~~~~^~
+ccompiler/emit_expr.c: In function 'emit_arr_higher':
+ccompiler/emit_expr.c:1975:45: warning: operand of '?:' changes signedness from 'int' to 'CmcNodeKind' due to unsignedness of other operand [-Wsign-compare]
+ 1975 |                     n->obj ? n->obj->kind : -1, (void*)arrn, arrn->name ? arrn->name : "?", capn ? capn : "?", em->cur_ncapt, et, (void*)as, as ? as->elem_type : -1, as ? as->type : -1, o.code ? o.code : "?");
+      |                                             ^~
+ccompiler/emit_expr.c:1975:163: warning: operand of '?:' changes signedness from 'int' to 'CmcType' due to unsignedness of other operand [-Wsign-compare]
+ 1975 |                     n->obj ? n->obj->kind : -1, (void*)arrn, arrn->name ? arrn->name : "?", capn ? capn : "?", em->cur_ncapt, et, (void*)as, as ? as->elem_type : -1, as ? as->type : -1, o.code ? o.code : "?");
+      |                                                                                                                                                                   ^~
+ccompiler/emit_expr.c:1975:183: warning: operand of '?:' changes signedness from 'int' to 'CmcType' due to unsignedness of other operand [-Wsign-compare]
+ 1975 |                     n->obj ? n->obj->kind : -1, (void*)arrn, arrn->name ? arrn->name : "?", capn ? capn : "?", em->cur_ncapt, et, (void*)as, as ? as->elem_type : -1, as ? as->type : -1, o.code ? o.code : "?");
+      |                                                                                                                                                                                       ^~
+ccompiler/emit_expr.c: In function 'infer_param_type_lite':
+ccompiler/emit_expr.c:3541:37: warning: unused parameter 'em' [-Wunused-parameter]
+ 3541 | CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
+      |                               ~~~~~~^~
+ccompiler/emit_stmt.c: In function 'emit_var_decl':
+ccompiler/emit_stmt.c:417:133: warning: operand of '?:' changes signedness from 'int' to 'CmcNodeKind' due to unsignedness of other operand [-Wsign-compare]
+  417 |                     if (getenv("CMC_DEBUG_ARR")) fprintf(stderr, "decl: name=%s rhs_kind=%d et=%d\n", name, d->rhs ? d->rhs->kind : -1, et);
+      |                                                                                                                                     ^~
+ccompiler/emit_class.c: In function 'emit_class':
+ccompiler/emit_class.c:252:60: warning: operand of '?:' changes signedness from 'int' to 'CmcNodeKind' due to unsignedness of other operand [-Wsign-compare]
+  252 |                     fnames[i], fvals[i] ? fvals[i]->kind : -1);
+      |                                                            ^~

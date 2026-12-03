@@ -1,0 +1,1 @@
+cmochi: examples/dynamic_typing.js -> build/dynamic_typing.c

@@ -1,0 +1,1 @@
+cmochi: examples/dynamic_stress.js -> build/dynamic_stress.c

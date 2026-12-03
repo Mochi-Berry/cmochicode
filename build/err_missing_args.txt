@@ -1,0 +1,1 @@
+cmochi: examples/missing_args.js -> build/missing_args.c
