@@ -2349,28 +2349,28 @@ static const char *mochi_regex_replace(const char *s, const char *pat, const cha
     return out;
 }
 
-/* RegExp literal support: /pattern/flags boxes into a tiny object. The
- * emitter's CT_OBJ convention stores a RAW pointer in the expression's code
- * slot and wraps it with mochi_obj_box() only where a mochi_val is needed,
- * so mochi_regex_box() returns the object pointer (not a mochi_val), and the
- * pattern/test accessors take that same raw pointer. The matching backend is
- * the same cmc_re_* engine the string .match/.replace paths already use. */
+/* RegExp literal support: /pattern/flags boxes into a tiny object, like the
+ * other builtin constructors (Map/Set/Error) that produce a boxed runtime
+ * value. The emitter types it CT_MOCHI_VAL (so a variable can hold it), wraps
+ * the object pointer with mochi_obj_box, and dispatches .test/.match/.replace
+ * off the EStr's "RegExp" struct_name at compile time. The matching backend
+ * is the same cmc_re_* engine the string .match/.replace paths already use. */
 typedef struct { const char *pattern; const char *flags; } CmcRegexObj;
 
-static void *mochi_regex_box(const char *pattern, const char *flags) {
+static mochi_val mochi_regex_box(const char *pattern, const char *flags) {
     CmcRegexObj *r = (CmcRegexObj *)CMC_ALLOC(sizeof *r);
-    if (!r) return NULL;
+    if (!r) return mochi_undef();
     r->pattern = mochi_map_strdup(pattern ? pattern : "");
     r->flags   = mochi_map_strdup(flags ? flags : "");
-    return r;
+    return mochi_obj_box(r);
 }
-static const char *mochi_regex_pattern(const void *v) {
-    if (!v) return "";
-    return ((const CmcRegexObj *)v)->pattern;
+static const char *mochi_regex_pattern(mochi_val v) {
+    if (v.t != 5 || !v.p) return "";
+    return ((const CmcRegexObj *)v.p)->pattern;
 }
-static int mochi_regex_test(const void *v, const char *s) {
-    if (!v) return 0;
-    const char *pat = ((const CmcRegexObj *)v)->pattern;
+static int mochi_regex_test(mochi_val v, const char *s) {
+    if (v.t != 5 || !v.p) return 0;
+    const char *pat = ((const CmcRegexObj *)v.p)->pattern;
     int ms, me, ng; CmcReCaps caps;
     return cmc_re_first(s, pat, 0, &ms, &me, &caps, &ng);
 }

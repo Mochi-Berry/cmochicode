@@ -39,8 +39,8 @@ EStr emit_literal(Emit *em, CmcNode *n) {
                 Buf pb; b_init(&pb); c_lit_n(&pb, n->str, n->str_len ? n->str_len : strlen(n->str));
                 Buf fb; b_init(&fb); c_lit(&fb, flags);
                 b_putf(&b, "mochi_regex_box(%s, %s)", pb.s, fb.s);
-                free(pb.s); free(fb.s);
-                return estr(b.s, CT_OBJ, 0, 0, "RegExp");
+                                free(pb.s); free(fb.s);
+                                return estr(b.s, CT_MOCHI_VAL, 0, 0, "RegExp");
             }
             c_lit_n(&b, n->str, n->str_len ? n->str_len : strlen(n->str)); return estr(b.s, CT_STR, 0, 1, NULL);
         case N_BOOL: return estr(n->boolval ? "1" : "0", CT_BOOL, 0, 0, NULL);

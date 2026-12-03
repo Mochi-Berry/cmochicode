@@ -94,8 +94,13 @@ static void decl_topvar_names(Emit *em, CmcNode *nd) {
                                                                     if (t != CT_MOCHI_VAL) t = cmc_type_of(em->ctx, &em->env, d->rhs);
                                                                 }
             } else if (d->rhs && d->rhs->kind == N_OBJ) {
-                t = CT_OBJ; sn = cmc_register_shape(em->ctx->arena, d->rhs);
-            } else if (d->rhs) {
+                            t = CT_OBJ; sn = cmc_register_shape(em->ctx->arena, d->rhs);
+                        } else if (d->rhs && d->rhs->kind == N_STR && d->rhs->is_regex) {
+                            /* a /pattern/flags literal is a boxed runtime value (like the
+                             * builtin constructors); keep the RegExp struct_name so the
+                             * method dispatch (.test/.match/.replace) sees it. */
+                            t = CT_MOCHI_VAL; sn = "RegExp";
+                                                    } else if (d->rhs) {
                 t = cmc_type_of(em->ctx, &em->env, d->rhs);
                 if (t == CT_UNKNOWN || t == CT_NULL || t == CT_UNDEF || t == CT_VOID)
                     t = CT_MOCHI_VAL;

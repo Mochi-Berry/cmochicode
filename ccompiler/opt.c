@@ -51,8 +51,12 @@ static int is_cc(CmcNode *n, Cc *out) {
     switch (n->kind) {
     case N_NUM:    out->kind = N_NUM;    out->num = n->num; return 1;
     case N_BIGINT: out->kind = N_BIGINT; out->bigint = n->bigint; return 1;
-    case N_STR:    out->kind = N_STR;    out->str = n->str;
-                   out->str_len = n->str_len; return 1;
+    case N_STR:    if (n->is_regex) return 0;   /* a /pattern/flags literal is a
+                          boxed RegExp, NOT a string constant: folding it would
+                          turn the receiver of .test/.match/.replace into a string
+                          (opt_propagate rebuilds it with is_regex dropped). */
+                       out->kind = N_STR;    out->str = n->str;
+                       out->str_len = n->str_len; return 1;
     case N_BOOL:   out->kind = N_BOOL;   out->boolval = n->boolval; return 1;
     case N_NULL:   out->kind = N_NULL;   return 1;
     case N_UNDEF:  out->kind = N_UNDEF;  return 1;

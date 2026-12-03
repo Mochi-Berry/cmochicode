@@ -1,7 +1,12 @@
-/* RegExp literals: /pattern/flags box into a CmcRegexObj and feed the same
- * cmc_re_* engine the string .match/.replace paths already use. */
+/* RegExp literals: /pattern/flags are boxed CT_MOCHI_VAL values (like the
+ * builtin constructors); .test/.match/.replace dispatch off the RegExp
+ * struct_name at compile time. Both inline literals and variables holding a
+ * regex work — the optimizer must never fold a regex into a plain string. */
 var re = /ab+c/g;
 console.log("test", re.test("xabbbcx"));
 console.log("replace", "abcabc".replace(/b/g, "Z"));
 console.log("test2", /^\d+$/.test("12345"));
 console.log("test3", /^\d+$/.test("12a45"));
+var digits = /^\d+$/;
+console.log("var-digits", digits.test("42"));
+console.log("var-alnum", digits.test("4a2"));
