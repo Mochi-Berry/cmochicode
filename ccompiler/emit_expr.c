@@ -520,9 +520,9 @@ EStr emit_member(Emit *em, CmcNode *n) {
                             if (!(idx.type == CT_STR || cmc_is_str_code(idx.code))) {
                                 Buf b, iv; b_init(&b); b_init(&iv);
                                 co_int(&iv, idx);
-                                b_putf(&b, "mochi_char_at(%s, %s)", o.code, iv.s);
-                                free(iv.s);
-                                return estr(b.s, CT_STR, 0, 1, NULL);
+                                b_putf(&b, "mochi_str_index(%s, %s)", o.code, iv.s);
+                                                                free(iv.s);
+                                                                return estr(b.s, CT_MOCHI_VAL, 0, 1, NULL);  /* s[i] is undefined OOB, not "" */
                             }
                             Buf ks; b_init(&ks); co_str(em, &ks, idx);
                             Buf b; b_init(&b);

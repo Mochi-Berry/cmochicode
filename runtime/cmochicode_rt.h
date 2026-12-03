@@ -1380,6 +1380,14 @@ static inline const char *mochi_char_at(const char *s, int i) {
     if (i < 0 || (size_t)i >= strlen(s)) return "";
     b[0] = s[i]; b[1] = 0; return b;
 }
+/* s[i]: a one-character string in range, undefined out of range (JS). charAt's
+ * "" is NOT correct here -- that is charAt's own contract, bracket indexing
+ * returns undefined. */
+static inline mochi_val mochi_str_index(const char *s, int i) {
+    if (i < 0 || (size_t)i >= strlen(s)) return mochi_undef();
+    char b[2]; b[0] = s[i]; b[1] = 0;
+    return mochi_str(b);
+}
 static inline const char *mochi_substr(const char *s, int st, int len) {
     size_t l = strlen(s);
     if (st < 0 || st >= (int)l) return "";
