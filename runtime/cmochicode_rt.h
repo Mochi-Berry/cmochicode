@@ -521,6 +521,29 @@ static inline double mochi_val_num(mochi_val v)  {
  * "a,b" first, which no longer parses as a number) — mochi_val_num returns the
  * union's raw .n (=0) for a boxed pointer, so unary + / numeric coercion of an
  * array or object needs this instead. */
+/* JS Number(str): 0 for ""/whitespace, NaN for anything that is not a fully
+ * numeric string. atof is lenient (atof("12abc")==12, atof("abc")==0), which
+ * silently turns Number("abc") and "abc"*2 into 0 instead of NaN. */
+static inline double mochi_str_to_num(const char *s) {
+    if (!s) return NAN;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') s++;
+    if (!*s) return 0;                       /* Number("") / Number("  ") === 0 */
+    int digits = 0, intpart = 0, fracpart = 0, expo = 0, seene = 0, seenp = 0;
+        const char *start = s;
+        if (*s == '+' || *s == '-') s++;
+        while (*s) {
+        if (*s >= '0' && *s <= '9') { digits = 1; if (seene) expo++; else if (!seenp) intpart++; else fracpart++; s++; }
+        else if (*s == '.' && !seenp && !seene) { seenp = 1; s++; }
+        else if ((*s == 'e' || *s == 'E') && !seene && digits) {
+            seene = 1; s++;
+            if (*s == '+' || *s == '-') s++;
+        }
+        else return NAN;                     /* trailing / embedded garbage => NaN */
+    }
+    if (!digits) return NAN;
+    if (!intpart && !fracpart && !expo) return NAN;
+    return atof(start);                       /* leading +/- and digits already validated */
+}
 static inline double mochi_to_number(mochi_val v) {
     if (v.t == 4) {                          /* array */
         if (!v.p) return 0;
