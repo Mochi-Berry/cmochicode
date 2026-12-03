@@ -524,25 +524,31 @@ static inline double mochi_val_num(mochi_val v)  {
 /* JS Number(str): 0 for ""/whitespace, NaN for anything that is not a fully
  * numeric string. atof is lenient (atof("12abc")==12, atof("abc")==0), which
  * silently turns Number("abc") and "abc"*2 into 0 instead of NaN. */
+static inline int mochi_is_ws(char c) {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11;  /* chars 32 9 10 13 12 11: space tab nl CR FF VT */
+
+}
+/* JS Number(str): trim both ends, "" => 0, a fully numeric string => its value,
+ * anything else => NaN. atof is lenient (atof("12abc")==12, atof("abc")==0) and
+ * would silently turn Number("abc") into 0. */
 static inline double mochi_str_to_num(const char *s) {
     if (!s) return NAN;
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') s++;
-    if (!*s) return 0;                       /* Number("") / Number("  ") === 0 */
-    int digits = 0, intpart = 0, fracpart = 0, expo = 0, seene = 0, seenp = 0;
-        const char *start = s;
-        if (*s == '+' || *s == '-') s++;
-        while (*s) {
-        if (*s >= '0' && *s <= '9') { digits = 1; if (seene) expo++; else if (!seenp) intpart++; else fracpart++; s++; }
-        else if (*s == '.' && !seenp && !seene) { seenp = 1; s++; }
-        else if ((*s == 'e' || *s == 'E') && !seene && digits) {
-            seene = 1; s++;
-            if (*s == '+' || *s == '-') s++;
-        }
-        else return NAN;                     /* trailing / embedded garbage => NaN */
+    const char *p = s;
+    while (mochi_is_ws(*p)) p++;
+    if (!*p) return 0;                       /* Number("") / Number("  ") === 0 */
+    const char *end = p;
+    while (*end) end++;
+    while (end > p && mochi_is_ws(end[-1])) end--;
+    int digits = 0, edigits = 0, seenp = 0, seene = 0;
+    if (*p == '+' || *p == '-') p++;
+    while (p < end) {                        /* manual advance: the 'e' branch consumes an extra char */
+        if (*p >= '0' && *p <= '9') { digits++; if (seene) edigits++; p++; }
+        else if (*p == '.' && !seenp && !seene) { seenp = 1; p++; }
+        else if ((*p == 'e' || *p == 'E') && !seene && digits) { seene = 1; p++; if (p < end && (*p == '+' || *p == '-')) p++; }
+        else return NAN;                     /* embedded/trailing garbage => NaN */
     }
-    if (!digits) return NAN;
-    if (!intpart && !fracpart && !expo) return NAN;
-    return atof(start);                       /* leading +/- and digits already validated */
+    if (!digits || (seene && !edigits)) return NAN;
+    return atof(s);                          /* validated above; atof parses the same value */
 }
 static inline double mochi_to_number(mochi_val v) {
     if (v.t == 4) {                          /* array */
