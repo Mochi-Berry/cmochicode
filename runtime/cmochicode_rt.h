@@ -1461,9 +1461,9 @@ static inline int mochi_str_last_index_of(const char *s, const char *needle) {
         if (!strncmp(s + i, needle, (size_t)ln)) return i;
     return -1;
 }
-static inline int mochi_char_code_at(const char *s, int i) {
-    if (i < 0 || (size_t)i >= strlen(s)) return -1;
-    return (int)(unsigned char)s[i];
+static inline double mochi_char_code_at(const char *s, int i) {   /* JS: NaN out of range, not -1 */
+    if (i < 0 || (size_t)i >= strlen(s)) return NAN;
+    return (double)(unsigned char)s[i];
 }
 static inline const char *mochi_str_concat2(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);

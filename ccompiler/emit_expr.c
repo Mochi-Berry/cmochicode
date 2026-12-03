@@ -3377,7 +3377,7 @@ EStr emit_call(Emit *em, CmcNode *n) {
                 t = CT_INT;
             } else if (strcmp(prop, "charCodeAt") == 0) {
                 b_putf(&b, "mochi_char_code_at(%s, %s)", o.code, args[0].code);
-                t = CT_INT;
+                                t = CT_DOUBLE;   /* JS: a Number (NaN out of range), not an int */
             } else if (strcmp(prop, "at") == 0) {
                 b_putf(&b, "mochi_str_at(%s, %s)", o.code, args[0].code);
             } else if (strcmp(prop, "concat") == 0) {
