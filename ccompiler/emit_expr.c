@@ -557,8 +557,42 @@ EStr emit_member(Emit *em, CmcNode *n) {
         return estr(b.s, CT_UNKNOWN, o.escapes, o.ptr, NULL);
     }
     const char *prop = n->prop ? n->prop->name : "";
-    return emit_member_field(em, o, n->obj, prop, n->optional);
-}
+        /* Static constants of the numeric built-in globals are compile-time literals
+         * in JS. Reading them as a property of the empty cmochi_undefined() pseudo
+         * object yields undefined (=> NaN in any arithmetic, so
+         * Number.MAX_SAFE_INTEGER + 1 === 9007199254740992 was false). They are
+         * folded here to their literal values instead. A local shadowing Math or
+         * Number is not expected in real programs. */
+        if (n->obj && n->obj->kind == N_IDENT && n->obj->name) {
+            const char *g = n->obj->name; double cn = 0; int is_const = 1;
+            if (strcmp(g, "Number") == 0) {
+                if (strcmp(prop, "MAX_SAFE_INTEGER") == 0) cn = 9007199254740991.0;
+                else if (strcmp(prop, "MIN_SAFE_INTEGER") == 0) cn = -9007199254740991.0;
+                else if (strcmp(prop, "MAX_VALUE") == 0) cn = 1.7976931348623157e308;
+                else if (strcmp(prop, "MIN_VALUE") == 0) cn = 5e-324;
+                else if (strcmp(prop, "EPSILON") == 0) cn = 2.220446049250313e-16;
+                else if (strcmp(prop, "POSITIVE_INFINITY") == 0) return estr(strdup("(1.0/0.0)"), CT_DOUBLE, 0, 0, NULL);
+                else if (strcmp(prop, "NEGATIVE_INFINITY") == 0) return estr(strdup("(-1.0/0.0)"), CT_DOUBLE, 0, 0, NULL);
+                else if (strcmp(prop, "NaN") == 0) return estr(strdup("(0.0/0.0)"), CT_DOUBLE, 0, 0, NULL);
+                else is_const = 0;
+            } else if (strcmp(g, "Math") == 0) {
+                if (strcmp(prop, "PI") == 0) cn = 3.141592653589793;
+                else if (strcmp(prop, "E") == 0) cn = 2.718281828459045;
+                else if (strcmp(prop, "LN2") == 0) cn = 0.6931471805599453;
+                else if (strcmp(prop, "LN10") == 0) cn = 2.302585092994046;
+                else if (strcmp(prop, "LOG2E") == 0) cn = 1.4426950408889634;
+                else if (strcmp(prop, "LOG10E") == 0) cn = 0.4342944819032518;
+                else if (strcmp(prop, "SQRT2") == 0) cn = 1.4142135623730951;
+                else if (strcmp(prop, "SQRT1_2") == 0) cn = 0.7071067811865476;
+                else is_const = 0;
+            } else is_const = 0;
+            if (is_const) {
+                char buf[48]; snprintf(buf, sizeof buf, "(%.17g)", cn);
+                return estr(strdup(buf), CT_DOUBLE, 0, 0, NULL);
+            }
+        }
+        return emit_member_field(em, o, n->obj, prop, n->optional);
+    }
 
 static void collect_cat_operands(Emit *em, CmcNode *n, CmcNode ***ops, int *cnt, int *cap) {
     if (n && n->kind == N_BIN && n->op == TK_PLUS &&
