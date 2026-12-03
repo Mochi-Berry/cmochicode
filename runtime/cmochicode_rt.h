@@ -2207,6 +2207,47 @@ static int cmc_re_group_index(const char *p, int pi) {
     for (int i = 0; i < pi; i++) if (p[i] == '(') g++;
     return g + 1;
 }
+static int cmc_re_class_match(char c, char k);
+/* a bracket expression spans [ ... ] with no nesting and no escaping except
+ * backslash, so the matching close is the first unescaped ]. */
+static int cmc_re_find_bracket(const char *p, int pi, int len) {
+    for (int i = pi + 1; i < len; i++) {
+        if (p[i] == '\\' && i + 1 < len) { i++; continue; }
+        if (p[i] == ']') return i;
+    }
+    return -1;
+}
+
+/* Does character c satisfy the class written between the delimiters (start =
+ * just past [, end = the ])? Supports negation ([^...]), ranges (a-z, A-Z,
+ * 0-9), the same escapes the atom matcher supports (\d \w \s) and plain
+ * literal members. */
+static int cmc_re_bracket_match(char c, const char *p, int start, int end) {
+    int neg = 0;
+    if (start < end && p[start] == '^') { neg = 1; start++; }
+    int in = 0;
+    for (int i = start; i < end; ) {
+        char a;
+        int j = i;
+        if (j < end && p[j] == '\\' && j + 1 < end) { j++; a = p[j++]; }
+        else { a = p[j++]; }
+        /* a..-b.. range */
+        if (j + 1 < end && p[j] == '-' && p[j + 1] != ']') {
+            char b;
+            int k = j + 1;
+            if (k < end && p[k] == '\\' && k + 1 < end) { k++; b = p[k++]; }
+            else { b = p[k++]; }
+            if ((unsigned char)c >= (unsigned char)a &&
+                (unsigned char)c <= (unsigned char)b) in = 1;
+            i = k;
+            continue;
+        }
+        if (c == a) in = 1;
+        else if (cmc_re_class_match(c, a) != 0) in = 1;
+        i = j;
+    }
+    return (neg ? !in : in) ? 1 : 0;
+}
 static int cmc_re_class_match(char c, char k) {
     if (k == 'd') return c >= '0' && c <= '9';
     if (k == 'w') return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
@@ -2218,6 +2259,12 @@ static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int
                              int si, CmcReCaps *caps, int ngroups, int *next) {
     (void)ngroups;
     *next = pi + 1;
+    if (p[pi] == '[') {
+        int close = cmc_re_find_bracket(p, pi, plen);
+        if (close < 0 || si >= slen) return -1;
+        *next = close + 1;
+        return cmc_re_bracket_match(s[si], p, pi + 1, close) ? si + 1 : -1;
+    }
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
         if (close < 0) return -1;
@@ -2270,9 +2317,15 @@ static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int 
         if (si != slen) return -1;
         return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
     }
+    /* a bracket expression consumes one character; it is a normal atom so the
+     * quantifier machinery below applies to it too ([a-z]+, [0-9]*, ...). */
     int atom_end;
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
+        if (close < 0) return -1;
+        atom_end = close + 1;
+    } else if (p[pi] == '[') {
+        int close = cmc_re_find_bracket(p, pi, plen);
         if (close < 0) return -1;
         atom_end = close + 1;
     } else if (p[pi] == '\\' && pi + 1 < plen) atom_end = pi + 2;

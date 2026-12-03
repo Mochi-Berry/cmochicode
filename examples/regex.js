@@ -10,3 +10,11 @@ console.log("test3", /^\d+$/.test("12a45"));
 var digits = /^\d+$/;
 console.log("var-digits", digits.test("42"));
 console.log("var-alnum", digits.test("4a2"));
+/* bracket classes: ranges, lists, negation, escapes inside the class */
+console.log("cls-range", /^[a-z]+$/.test("hello"));
+console.log("cls-list", /[abc]/.test("zebra"));
+console.log("cls-neg", /[^0-9]+$/.test("abc"));
+console.log("cls-digits", /^[0-9]+$/.test("90210"));
+var mixed = /^[a-f0-9x-]+$/;
+console.log("cls-mixed-hex", mixed.test("dead-beef-42"));
+console.log("cls-mixed-bad", mixed.test("deadgolf"));
