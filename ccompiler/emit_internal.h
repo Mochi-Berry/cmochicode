@@ -33,6 +33,21 @@ typedef struct {
     int         u_n;
     int       try_depth;
     const char *last_thrown;
+    /* switch: C has no fallthrough-friendly `switch` for non-integer
+     * discriminants, so cases are emitted as a goto chain. `sw_no` is the
+     * stack of active switch ids (a `break` inside a switch jumps to the end
+     * label of the innermost one; a `break` inside a loop inside a switch must
+     * break the LOOP, so the loop emitters push/pop this stack). */
+    int       sw_n;
+        int       sw_no[32];
+        int       sw_d;
+        int       sw_end;   /* id of the innermost switch (for its break target) */
+        /* labelled statements: `lbl: loop { ... break lbl; ... }` */
+    const char *lbl_js[16];
+    char       lbl_end[16][48];
+    int        lbl_loopd[16];
+    int        lbl_d;
+    int        loop_d;
     /* locals assigned inside a try/catch must be volatile: a longjmp makes
        any auto variable modified between setjmp and longjmp indeterminate */
     const char *vol_names[64]; int vol_n;
