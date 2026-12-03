@@ -67,16 +67,21 @@ static int peek_tok_kind(Parser *p, CmcTokKind k) {
     p->lx = save;
     return ok;
 }
-/* `get`/`set` immediately followed by an identifier => object accessor member */
+/* `get`/`set` immediately followed by a member name => object accessor member.
+ * NB: p->cur already holds the `get`/`set` token and p->lx is positioned
+ * AFTER it, so the first peek must be the member name — peeking `p->lx` for
+ * the keyword itself reads one token too far and the accessor is missed. */
 static int peek_accessor(Parser *p, int *is_setter) {
+    if (p->cur.kind != TK_IDENT) return 0;
+    int setter = cmc_slice_eq(p->cur.text, "set");
+    if (!setter && !cmc_slice_eq(p->cur.text, "get")) return 0;
     CmcLexer save = p->lx;
-    CmcToken a = cmc_lex_next(&p->lx);
-    int ok = 0;
-    if (a.kind == TK_IDENT && (cmc_slice_eq(a.text, "get") || cmc_slice_eq(a.text, "set"))) {
-        CmcToken b = cmc_lex_next(&p->lx);
-        if (b.kind == TK_IDENT) { *is_setter = cmc_slice_eq(a.text, "set"); ok = 1; }
-    }
+    CmcToken b = cmc_lex_next(&p->lx);
+    /* a plain property named get/set (`{ get: 1 }`) and the METHOD shorthand
+     * `get() { }` are not accessors: only a member name following the keyword is */
+    int ok = (b.kind == TK_IDENT || b.kind == TK_STR || b.kind == TK_NUM);
     p->lx = save;
+    if (ok) *is_setter = setter;
     return ok;
 }
 static void expect_word(Parser *p, const char *w) {
@@ -1126,6 +1131,12 @@ static CmcNode *parse_stmt(Parser *p) {
             CmcNode **cases = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
             CmcNode **tests = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
             while (!check(p, TK_RBRACE) && !check(p, TK_EOF)) {
+                /* grow BEFORE writing tests[cnt]: writing past cap (here: the 5th
+                 * clause, cap starts at 4) corrupts the adjacent arena allocation
+                 * and silently loses an earlier case body (the first case body of
+                 * `case "a": return "alpha"; ... case 2: case 3: fall-through;`
+                 * was dropped). */
+                if (cnt == cap) { cap *= 2; CmcNode **nc = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(nc, cases, cnt * sizeof(CmcNode *)); cases = nc; CmcNode **nt = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(nt, tests, cnt * sizeof(CmcNode *)); tests = nt; }
                 CmcNode *c = new_node(p, N_BLOCK);
                 int ccap = 4, ccnt = 0;
                 CmcNode **cstmts = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * ccap);
@@ -1142,7 +1153,6 @@ static CmcNode *parse_stmt(Parser *p) {
                     cstmts[ccnt++] = st;
                 }
                 c->stmts = cstmts; c->nstmts = ccnt;
-                if (cnt == cap) { cap *= 2; CmcNode **nc = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(nc, cases, cnt * sizeof(CmcNode *)); cases = nc; CmcNode **nt = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(nt, tests, cnt * sizeof(CmcNode *)); tests = nt; }
                 cases[cnt] = c; cnt++;
             }
             expect(p, TK_RBRACE);
