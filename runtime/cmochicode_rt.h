@@ -782,6 +782,16 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
 }
 static void mochi_val_set(mochi_val v, const char *k, mochi_val x) {
     if (!k) return;
+    if (v.t == 4 && v.p) {
+        /* boxed array (e.g. the `arguments` object): store by index. */
+        mochi_array *a = (mochi_array *)v.p;
+        int idx = atoi(k);
+        if (idx < 0) return;
+        while (a->len < idx) mochi_array_push(a, mochi_undef());
+        if (idx < a->len) a->items[idx] = x;
+        else mochi_array_push(a, x);
+        return;
+    }
     if (mochi_is_fn(v)) {
         mochi_fnrec *f = (mochi_fnrec *)v.p;
         if (!f->props) f->props = mochi_map_new();

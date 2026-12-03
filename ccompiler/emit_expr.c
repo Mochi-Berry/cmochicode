@@ -4333,6 +4333,10 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
                 else b_putf(&sh, "%s %s", cmc_type_name(pt[i]), fn->params[i]->name);
             } else b_put(&sh, "double p");
         }
+        if (uses_args) {
+            if (fn->nparams > 0) b_put(&sh, ", ");
+            b_put(&sh, "int __cmc_argc, mochi_val *__cmc_argv");
+        }
         b_put(&sh, ");\n");
         b_putf(&sh, "static mochi_val __shim_%s(int argc, mochi_val *argv, void *env) {\n", fn->fname);
         b_put(&sh, "    (void)argc; (void)env;\n");
