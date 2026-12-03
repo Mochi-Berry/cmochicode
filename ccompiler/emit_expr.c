@@ -33,7 +33,16 @@ EStr emit_literal(Emit *em, CmcNode *n) {
             num_lit(&b, n->num);
             return estr(b.s, CT_DOUBLE, 0, 0, NULL);
         case N_BIGINT: b_putf(&b, "%lldLL", n->bigint); return estr(b.s, CT_INT64, 0, 0, NULL);
-        case N_STR: c_lit_n(&b, n->str, n->str_len ? n->str_len : strlen(n->str)); return estr(b.s, CT_STR, 0, 1, NULL);
+        case N_STR:
+            if (n->is_regex) {
+                const char *flags = n->regex_flags ? n->regex_flags : "";
+                Buf pb; b_init(&pb); c_lit_n(&pb, n->str, n->str_len ? n->str_len : strlen(n->str));
+                Buf fb; b_init(&fb); c_lit(&fb, flags);
+                b_putf(&b, "mochi_regex_box(%s, %s)", pb.s, fb.s);
+                free(pb.s); free(fb.s);
+                return estr(b.s, CT_OBJ, 0, 0, "RegExp");
+            }
+            c_lit_n(&b, n->str, n->str_len ? n->str_len : strlen(n->str)); return estr(b.s, CT_STR, 0, 1, NULL);
         case N_BOOL: return estr(n->boolval ? "1" : "0", CT_BOOL, 0, 0, NULL);
         case N_NULL: return estr("NULL", CT_NULL, 0, 1, NULL);
         case N_UNDEF: return estr("0", CT_UNDEF, 0, 0, NULL);
@@ -137,6 +146,7 @@ void cmc_emit_json_helper(Emit *em, const char *sn);
 
 static int capt_is_ref(Emit *em, const char *name);
 static const char *capt_lvalue(Emit *em, const char *name);
+static int fn_uses_arguments(CmcNode *n);
 EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, int optional) {
     /* function.length: params before the first default / rest — must be
      * checked FIRST, because a function name used as a value is now boxed
@@ -186,31 +196,11 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
             return estr(b.s, CT_INT, 0, 0, NULL);
         }
     if (o.type == CT_MOCHI_VAL && strcmp(prop, "length") == 0) {
-                Buf b; b_init(&b);
-                b_putf(&b, "mochi_val_length(%s)", o.code);
-                return estr(b.s, CT_INT, 0, 0, NULL);
-            }
-        /* ---- typed primitive receivers: array / string ----
-         * `a.length` / `s.length` are fields (handled above); every OTHER property
-         * of a typed array or string is a prototype method or a missing property.
-         * The typed fall-through below emitted `a.nope` as a bogus C member
-         * access, whose static type made `typeof a.nope` answer "number" and
-         * `a.nope === undefined` answer false. mochi_method_value lowers both
-         * cases to JS: a boxed method value (typeof "function") for a name the
-         * runtime can dispatch, undefined otherwise. A direct CALL (`a.map(cb)`)
-         * dispatches statically before reaching this function, so this branch
-         * never pays for the boxing on the hot path. */
-        if ((o.type == CT_ARR || o.type == CT_STR) && strcmp(prop, "length") != 0) {
-            Buf recv; b_init(&recv);
-            if (o.type == CT_ARR) b_putf(&recv, "mochi_arr_box(%s)", o.code);
-            else b_putf(&recv, "mochi_str(%s)", o.code);
-            Buf k; b_init(&k); c_lit(&k, prop);
             Buf b; b_init(&b);
-            b_putf(&b, "mochi_method_value(%s, %s)", recv.s, k.s);
-            free(recv.s); free(k.s);
-            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+            b_putf(&b, "mochi_val_length(%s)", o.code);
+            return estr(b.s, CT_INT, 0, 0, NULL);
         }
-        if (o.type == CT_MOCHI_VAL) {
+    if (o.type == CT_MOCHI_VAL) {
         Buf b; b_init(&b);
         Buf k; b_init(&k); c_lit(&k, prop);
         b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
@@ -398,7 +388,7 @@ void cmc_emit_json_helper(Emit *em, const char *sn) {
     if (cmc_dk_is(sn)) {
         b_put(&g, "    for (MochiMapEntry *e = o->extra ? o->extra->head : NULL; e; e = e->next) {\n");
         b_put(&g, "        if (!first) off += snprintf(buf + off, sizeof buf - off, \",\"); first = 0;\n");
-        b_put(&g, "        off += snprintf(buf + off, sizeof buf - off, \"%%s:%%s\", e->key, mochi_val_json(e->val));\n");
+        b_put(&g, "        off += snprintf(buf + off, sizeof buf - off, \"%s:%s\", mochi_val_json(mochi_str(e->key)), mochi_val_json(e->val));\n");
         b_put(&g, "    }\n");
     }
     b_put(&g, "    snprintf(buf + off, sizeof buf - off, \"}\");\n");
@@ -1574,6 +1564,15 @@ EStr emit_object(Emit *em, CmcNode *n) {
             b_putf(&aset, "%s_set(%s, %s, %s);", sn, obj, ak.s, fe.code);
             e_preline(em, aset.s);
             free(aset.s); free(ak.s);
+            /* mirror into the object adapter: mochi_val_get routes struct
+             * objects through the adapter module, so the boxed method must
+             * live there too or `obj[name](...)` finds nothing callable. */
+            Buf aak; b_init(&aak); c_lit(&aak, pr->key);
+            Buf aab; b_init(&aab); co_box(&aab, fe);
+            Buf aaset; b_init(&aaset);
+            b_putf(&aaset, "mochi_obj_adapter_set(%s, %s, %s);", obj, aak.s, aab.s);
+            e_preline(em, aaset.s);
+            free(aaset.s); free(aab.s); free(aak.s);
             continue; /* no direct field assignment; calls are inlined */
         }
         Buf v; b_init(&v);
@@ -1705,6 +1704,95 @@ int arrow_captures(Emit *em, CmcNode *arrow) {
     return 0;
 }
 
+/* is `name` read as a free variable by any arrow/function nested in `body`? */
+static int local_captured_by_nested(CmcNode *body, const char *name) {
+    if (!body || !name) return 0;
+    CmcNode *stack[512]; int sp = 0; stack[sp++] = body;
+    while (sp) {
+        CmcNode *cur = stack[--sp];
+        if (!cur) continue;
+        if (cur->kind == N_ARROW || cur->kind == N_FUNC) {
+            CmcFreeVar fv[64]; int nfv = 0;
+            fv_walk(cur->body, fv, &nfv);
+            for (int i = 0; i < nfv; i++) {
+                if (!fv[i].name || strcmp(fv[i].name, name)) continue;
+                if (fv_is_param(cur, name)) continue;
+                if (fv_is_declared(cur->body, name)) continue;
+                return 1;
+            }
+            continue; /* a nested function is a separate scope; do not descend */
+        }
+        if (cur->lhs) stack[sp++] = cur->lhs;
+        if (cur->rhs) stack[sp++] = cur->rhs;
+        if (cur->obj) stack[sp++] = cur->obj;
+        if (cur->prop) stack[sp++] = cur->prop;
+        if (cur->cons) stack[sp++] = cur->cons;
+        if (cur->alt) stack[sp++] = cur->alt;
+        if (cur->third && cur->kind != N_UPDATE) stack[sp++] = cur->third;
+        if (cur->init) stack[sp++] = cur->init;
+        if (cur->test) stack[sp++] = cur->test;
+        if (cur->update) stack[sp++] = cur->update;
+        if (cur->stmt) stack[sp++] = cur->stmt;
+        if (cur->body) stack[sp++] = cur->body;
+        if (cur->left) stack[sp++] = cur->left;
+        for (int i = 0; i < cur->nargs; i++) stack[sp++] = cur->args[i];
+        for (int i = 0; i < cur->nstmts; i++) stack[sp++] = cur->stmts[i];
+        for (int i = 0; i < cur->nelems; i++) stack[sp++] = cur->elems[i];
+        for (int i = 0; i < cur->nprops; i++) if (cur->props[i].value) stack[sp++] = cur->props[i].value;
+        for (int i = 0; i < cur->nexprs; i++) stack[sp++] = cur->exprs[i];
+    }
+    return 0;
+}
+
+/* Register a shared heap cell for every mutable local (`let`/`var`) that a
+ * nested closure captures. JS closures capture the *binding*, not the value,
+ * so the cell must be shared by every closure and by the enclosing function.
+ * Runs before the body is emitted so both the `let` declaration and the
+ * closure env structs see the cell. */
+static void capture_ref_prepass(Emit *em, CmcNode *fn) {
+    if (!fn || !fn->body) return;
+    CmcNode *stack[512]; int sp = 0; stack[sp++] = fn->body;
+    while (sp) {
+        CmcNode *cur = stack[--sp];
+        if (!cur) continue;
+        if (cur->kind == N_ARROW || cur->kind == N_FUNC) continue; /* separate scope */
+        if (cur->kind == N_VAR) {
+            for (int i = 0; i < cur->nstmts; i++) {
+                CmcNode *d = cur->stmts[i];
+                if (!d || d->kind != N_ASSIGN || !d->lhs || d->lhs->kind != N_IDENT) continue;
+                if (d->op == TK_CONST) continue;  /* const never rebinds */
+                const char *name = d->lhs->name;
+                if (!name || ref_cell_for(em, name) || em->ref_n >= 8) continue;
+                if (local_captured_by_nested(fn->body, name)) {
+                    char cell[64]; snprintf(cell, sizeof cell, "__cmc_rc_%s", name);
+                    em->ref_name[em->ref_n] = cmc_arena_strndup(em->ctx->arena, name, strlen(name));
+                    em->ref_cell[em->ref_n] = cmc_arena_strndup(em->ctx->arena, cell, strlen(cell));
+                    em->ref_n++;
+                }
+            }
+            continue;
+        }
+        if (cur->lhs) stack[sp++] = cur->lhs;
+        if (cur->rhs) stack[sp++] = cur->rhs;
+        if (cur->obj) stack[sp++] = cur->obj;
+        if (cur->prop) stack[sp++] = cur->prop;
+        if (cur->cons) stack[sp++] = cur->cons;
+        if (cur->alt) stack[sp++] = cur->alt;
+        if (cur->third && cur->kind != N_UPDATE) stack[sp++] = cur->third;
+        if (cur->init) stack[sp++] = cur->init;
+        if (cur->test) stack[sp++] = cur->test;
+        if (cur->update) stack[sp++] = cur->update;
+        if (cur->stmt) stack[sp++] = cur->stmt;
+        if (cur->body) stack[sp++] = cur->body;
+        if (cur->left) stack[sp++] = cur->left;
+        for (int i = 0; i < cur->nargs; i++) stack[sp++] = cur->args[i];
+        for (int i = 0; i < cur->nstmts; i++) stack[sp++] = cur->stmts[i];
+        for (int i = 0; i < cur->nelems; i++) stack[sp++] = cur->elems[i];
+        for (int i = 0; i < cur->nprops; i++) if (cur->props[i].value) stack[sp++] = cur->props[i].value;
+        for (int i = 0; i < cur->nexprs; i++) stack[sp++] = cur->exprs[i];
+    }
+}
+
 static int fv_has(CmcFreeVar *out, int cnt, const char *name) {
     for (int i = 0; i < cnt; i++)
         if (out[i].name && !strcmp(out[i].name, name)) return 1;
@@ -1789,6 +1877,39 @@ static int fv_decl_scan(CmcNode *nd, const char *name) {
 }
 static int fv_is_declared(CmcNode *body, const char *name) {
     return fv_decl_scan(body, name);
+}
+/* Does this function's OWN body read `arguments`? A nested closure gets its
+ * own arguments object, so the walk stops at its boundary. */
+static int fn_uses_arguments(CmcNode *n) {
+    if (!n) return 0;
+    CmcNode *body = (n->kind == N_ARROW || n->kind == N_FUNC) ? n->body : n;
+    CmcNode *stack[512]; int sp = 0;
+    if (body) stack[sp++] = body;
+    while (sp) {
+        CmcNode *nd = stack[--sp];
+        if (!nd) continue;
+        if (nd->kind == N_ARROW || nd->kind == N_FUNC) continue;  /* own arguments */
+        if (nd->kind == N_IDENT && nd->name && !strcmp(nd->name, "arguments")) return 1;
+        if (nd->lhs) stack[sp++] = nd->lhs;
+        if (nd->rhs) stack[sp++] = nd->rhs;
+        if (nd->obj) stack[sp++] = nd->obj;
+        if (nd->prop) stack[sp++] = nd->prop;
+        if (nd->cons) stack[sp++] = nd->cons;
+        if (nd->alt) stack[sp++] = nd->alt;
+        if (nd->init) stack[sp++] = nd->init;
+        if (nd->test) stack[sp++] = nd->test;
+        if (nd->update) stack[sp++] = nd->update;
+        if (nd->stmt) stack[sp++] = nd->stmt;
+        if (nd->body) stack[sp++] = nd->body;
+        if (nd->left) stack[sp++] = nd->left;
+        if (nd->kind != N_UPDATE && cmc_child(nd->third)) stack[sp++] = cmc_child(nd->third);
+        for (int i = 0; i < nd->nargs; i++) stack[sp++] = nd->args[i];
+        for (int i = 0; i < nd->nstmts; i++) stack[sp++] = nd->stmts[i];
+        for (int i = 0; i < nd->nelems; i++) stack[sp++] = nd->elems[i];
+        for (int i = 0; i < nd->nprops; i++) if (nd->props[i].value) stack[sp++] = nd->props[i].value;
+        for (int i = 0; i < nd->nexprs; i++) stack[sp++] = nd->exprs[i];
+    }
+    return 0;
 }
 EStr emit_stored_fn_call(Emit *em, CmcNode *n, EStr o);
 EStr emit_call(Emit *em, CmcNode *n);
@@ -1919,7 +2040,8 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
     em->out = body;
     em->pre = bodypre;
     cmc_env_push(&em->env, em->ctx->arena);
-    /* signature: bool has_X, <type> X for EVERY param (nullish guard). */
+        capture_ref_prepass(em, n);   /* register shared cells for closure-captured let/var */
+        /* signature: bool has_X, <type> X for EVERY param (nullish guard). */
     Buf sig; b_init(&sig);
     b_putf(&sig, "static %s %s(", cmc_type_name(ret), fnname);
     for (int i = 0; i < np; i++) {
@@ -1946,6 +2068,8 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
         cs->struct_name = fv[i].sn;
     }
     if (nfv > 0) { if (np > 0) b_put(&sig, ", "); b_put(&sig, "void *__env"); }
+    int uses_args = fn_uses_arguments(n);
+    if (uses_args) { if (np > 0 || nfv > 0) b_put(&sig, ", "); b_put(&sig, "int __cmc_argc, mochi_val *__cmc_argv"); }
     b_put(&sig, ") {");
     b_putn(&em->fn_fwd, sig.s, sig.len > 0 ? sig.len - 1 : 0); b_put(&em->fn_fwd, ";\n");
     /* set the current function's capture set for emit_ident to rewrite */
@@ -1955,6 +2079,12 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
     e_line(em, sig.s);
     free(sig.s);
     em->indent++;
+    if (uses_args) {
+        /* the `arguments` object: a live array of this call's positional args */
+        e_linef(em, "mochi_val __cmc_arguments = mochi_argv_box(__cmc_argc, __cmc_argv);");
+        CmcSym *asym = cmc_env_decl(&em->env, "arguments", CT_MOCHI_VAL, SYM_LOCAL);
+        asym->cname = "__cmc_arguments";
+    }
     /* default-value resets: if (!has_X) X = default; */
     for (int i = 0; i < np; i++) {
         if (!pdef[i] || prest[i]) continue;
@@ -2042,6 +2172,7 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
             }
         }
         if (nfv > 0) { if (np > 0) b_put(&sh, ", "); b_put(&sh, "env"); }
+        if (uses_args) { if (np > 0 || nfv > 0) b_put(&sh, ", "); b_put(&sh, "argc, argv"); }
         b_put(&sh, ");\n");
         b_put(&sh, "    ");
         if (ret == CT_STR) b_put(&sh, "return mochi_str(__r);\n");
@@ -2810,8 +2941,33 @@ EStr emit_call(Emit *em, CmcNode *n) {
                 b_put(&b, ")");
                 t = rt;
             } else if (s && s->kind == SYM_FUNC) {
-                b_putf(&b, "%s(", s->cname);
                 CmcNode *fn = s->func_node;
+                if (fn_uses_arguments(fn)) {
+                    /* an `arguments`-using function: route the call through its
+                     * shim, the one place that holds the real argc/argv. The
+                     * direct positional call could not supply them. */
+                    CmcType rt = s->type;
+                    Buf sc; b_init(&sc);
+                    if (n->nargs > 0) {
+                        b_putf(&sc, "__shim_%s(%d, (mochi_val[]){", s->cname, n->nargs);
+                        for (int i = 0; i < n->nargs; i++) {
+                            if (i) b_put(&sc, ", ");
+                            Buf v; b_init(&v); co_box(&v, args[i]); b_put(&sc, v.s); free(v.s);
+                        }
+                        b_put(&sc, "}, NULL)");
+                    } else {
+                        b_putf(&sc, "__shim_%s(0, (mochi_val *)0, NULL)", s->cname);
+                    }
+                    if (rt == CT_STR) b_putf(&b, "mochi_val_str(%s)", sc.s);
+                    else if (rt == CT_BOOL) b_putf(&b, "mochi_val_bool(%s)", sc.s);
+                    else if (cmc_is_numeric(rt)) b_putf(&b, "mochi_val_num(%s)", sc.s);
+                    else b_putf(&b, "%s", sc.s);
+                    free(sc.s);
+                    t = (rt == CT_STR || rt == CT_BOOL || cmc_is_numeric(rt)) ? rt : CT_MOCHI_VAL;
+                    free(args);
+                    return estr(b.s, t, 0, 0, NULL);
+                }
+                b_putf(&b, "%s(", s->cname);
                 /* dynamic-arity call: materialize all args into a mochi_array */
                 int spread = has_call_spread(n);
                 const char *cargs = spread ? build_call_arg_array(em, n, args) : NULL;
@@ -3175,6 +3331,35 @@ EStr emit_call(Emit *em, CmcNode *n) {
                                         }
                                     }
                                 }
+                                /* Object.defineProperty(o, key, {value: v}) — data
+                                 * descriptor on a statically-shaped object. The shape's
+                                 * generated _set helper writes the key into the overflow
+                                 * map (visible to %s_get reads and the JSON formatter),
+                                 * matching JS for data descriptors. Accessor descriptors
+                                 * ({get}) are not lowered here — still a DIFF. */
+                                if (m->obj && m->obj->kind == N_IDENT && m->obj->name &&
+                                    !strcmp(m->obj->name, "Object") && !strcmp(prop, "defineProperty") &&
+                                    n->nargs == 3) {
+                                    const char *key = kfold(em, n->args[1]);
+                                    CmcNode *desc = n->args[2];
+                                    if (key && desc && desc->kind == N_OBJ) {
+                                        EStr tgt = emit_expr(em, n->args[0]);
+                                        if (tgt.type == CT_OBJ && tgt.struct_name) {
+                                            for (int pi = 0; pi < desc->nprops; pi++) {
+                                                if (!desc->props[pi].key || desc->props[pi].spread) continue;
+                                                if (strcmp(desc->props[pi].key, "value") != 0) continue;
+                                                EStr v = emit_expr(em, desc->props[pi].value);
+                                                Buf b; b_init(&b);
+                                                char *bv = dk_box(v.type, v.code);
+                                                ensure_dk_helpers(em, tgt.struct_name);
+                                                b_putf(&b, "(%s_set(%s, \"%s\", %s), mochi_obj_box(%s))",
+                                                       tgt.struct_name, tgt.code, key, bv, tgt.code);
+                                                free(bv);
+                                                return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+                                            }
+                                        }
+                                    }
+                                }
                                 if (m->obj && m->obj->kind == N_IDENT && m->obj->name &&
                                     !strcmp(m->obj->name, "JSON") && !strcmp(prop, "parse") && n->nargs == 1) {
             Buf s; b_init(&s);
@@ -3278,10 +3463,20 @@ EStr emit_call(Emit *em, CmcNode *n) {
             free(args);
             return estr(b.s, t, 0, 0, NULL);
         }
+        if (o.struct_name && !strcmp(o.struct_name, "RegExp") && strcmp(prop, "test") == 0 && n->nargs >= 1) {
+            EStr a = emit_expr(em, n->args[0]);
+            Buf ab, tb; b_init(&ab); b_init(&tb); co_str(em, &ab, a);
+            b_putf(&tb, "mochi_regex_test(%s, %s)", o.code, ab.s);
+            free(ab.s);
+            return estr(tb.s, CT_BOOL, 0, 0, NULL);
+        }
         if (o.type == CT_STR && n->nargs >= 1 && strcmp(prop, "match") == 0) {
             EStr pat = emit_expr(em, n->args[0]);
             Buf pats, rb; b_init(&pats); b_init(&rb);
-            co_str(em, &pats, pat);
+            if (pat.struct_name && !strcmp(pat.struct_name, "RegExp"))
+                b_putf(&pats, "mochi_regex_pattern(%s)", pat.code);
+            else
+                co_str(em, &pats, pat);
             b_putf(&rb, "mochi_regex_match(%s, %s)", o.code, pats.s);
                         free(pats.s);
                         return estr(rb.s, CT_ARR, 0, 0, NULL);
@@ -3307,9 +3502,9 @@ EStr emit_call(Emit *em, CmcNode *n) {
                     EStr pat = emit_expr(em, n->args[0]);
                     EStr rep = emit_expr(em, n->args[1]);
                     Buf pats, reps, rb; b_init(&pats); b_init(&reps); b_init(&rb);
-                    if (pat.type == CT_OBJ && pat.struct_name && !strcmp(pat.struct_name, "RegExp")) {
+                    if (pat.struct_name && !strcmp(pat.struct_name, "RegExp")) {
                         /* RegExp.replace: first regex match, $1..$9 group expansion */
-                        co_str(em, &pats, pat);
+                        b_putf(&pats, "mochi_regex_pattern(%s)", pat.code);
                         co_str(em, &reps, rep);
                         b_putf(&rb, "mochi_regex_replace(%s, %s, %s)", o.code, pats.s, reps.s);
                     } else {
@@ -3727,7 +3922,11 @@ EStr emit_call(Emit *em, CmcNode *n) {
             else if (strcmp(prop, "repeat") == 0) b_putf(&b, "mochi_repeat(%s, %s)", o.code, args[0].code);
             else if (strcmp(prop, "replace") == 0) b_putf(&b, "mochi_replace(%s, %s, %s)", o.code, args[0].code, args[1].code);
             else if (strcmp(prop, "split") == 0) {
-                if (n->nargs > 1) {
+                if (args[0].struct_name && !strcmp(args[0].struct_name, "RegExp")) {
+                    /* regex split: every match is a separator */
+                    b_putf(&b, "mochi_regex_split(%s, %s)", args[0].code, o.code);
+                    t = CT_ARR;
+                } else if (n->nargs > 1) {
                     Buf lim; b_init(&lim); co_num(em, &lim, args[1]);
                     b_putf(&b, "mochi_split_limit(%s, %s, (int)%s)", o.code, args[0].code, lim.s);
                     free(lim.s);
@@ -4053,6 +4252,7 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
     }
     vol_pass(em, fn->body);
     cmc_env_push(&em->env, em->ctx->arena);
+    capture_ref_prepass(em, fn);   /* register shared cells for closure-captured let/var */
     Buf sig; b_init(&sig);
     const char *hot = em->ctx->aot_hints ? "MOCHI_HOT " : "";
     if (rshape) b_putf(&sig, "static %sstruct %s * %s(", hot, rshape, fn->fname);
@@ -4074,19 +4274,28 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
             }
         } else b_put(&sig, "double p");
     }
-    b_put(&sig, ") {");
-    {
-        size_t flen = sig.len;
-        while (flen > 0 && (sig.s[flen - 1] == ' ' || sig.s[flen - 1] == '{')) flen--;
-        b_putn(&em->fn_fwd, sig.s, flen);
-    }
+    int uses_args = fn_uses_arguments(fn);
+        if (uses_args && fn->nparams > 0) b_put(&sig, ", ");
+        if (uses_args) b_put(&sig, "int __cmc_argc, mochi_val *__cmc_argv");
+        b_put(&sig, ") {");
+        {
+            size_t flen = sig.len;
+            while (flen > 0 && (sig.s[flen - 1] == ' ' || sig.s[flen - 1] == '{')) flen--;
+            b_putn(&em->fn_fwd, sig.s, flen);
+        }
     b_put(&em->fn_fwd, ";\n");
     e_line(em, sig.s);
-    free(sig.s);
-    em->indent++;
-    int save_top = em->top_level;
-    em->top_level = 0;
-    const char *save_gen = em->gen_values;
+        free(sig.s);
+        em->indent++;
+        if (uses_args) {
+            /* the `arguments` object: a live array of this call's positional args */
+            e_linef(em, "mochi_val __cmc_arguments = mochi_argv_box(__cmc_argc, __cmc_argv);");
+            CmcSym *asym = cmc_env_decl(&em->env, "arguments", CT_MOCHI_VAL, SYM_LOCAL);
+            asym->cname = "__cmc_arguments";
+        }
+        int save_top = em->top_level;
+        em->top_level = 0;
+        const char *save_gen = em->gen_values;
     if (isgen) {
         const char *gv = tmp_name(em, "genvals");
         em->gen_values = gv;
@@ -4154,6 +4363,7 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
                 b_putf(&sh, "(argc > %d ? mochi_val_num(argv[%d]) : 0)", i, i);
             }
         }
+        if (uses_args) { if (fn->nparams > 0) b_put(&sh, ", "); b_put(&sh, "argc, argv"); }
         b_put(&sh, ");\n");
         b_put(&sh, "    ");
         if (ret == CT_STR) b_put(&sh, "return mochi_str(__r);\n");
