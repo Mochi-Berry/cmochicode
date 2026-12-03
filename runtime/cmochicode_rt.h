@@ -716,6 +716,7 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
     if (!k) return mochi_undef();
     if (mochi_is_fn(v)) {
         mochi_fnrec *f = (mochi_fnrec *)v.p;
+        if (!strcmp(k, "name")) return mochi_str(f->name ? f->name : "");
         if (!f->props) f->props = mochi_map_new();
         if (!strcmp(k, "prototype")) {
             mochi_val p = mochi_map_get(f->props, "prototype");

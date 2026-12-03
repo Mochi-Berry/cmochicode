@@ -359,6 +359,40 @@ void emit_class(Emit *em, CmcNode *n) {
                     CmcSym *cls = cmc_env_decl(&em->env, n->fname, CT_OBJ, SYM_FUNC);
                     cls->struct_name = sn;
                 }
+                /* class-as-value: `typeof A` / `A.name` / calling A(...) boxes the class
+                 * as a function, so that function must exist and must construct. */
+                if (ctor && ctor_shape && n->fname) {
+                    int ci = -1;
+                    for (int i = 0; i < em->cl_n; i++)
+                        if (em->cl_ctor[i] == ctor) { ci = i; break; }
+                    int cn = (ci >= 0 && em->cl_ctor_np[ci] > 8) ? 8 :
+                             (ci >= 0 ? em->cl_ctor_np[ci] : 0);
+                    Buf sb; b_init(&sb);
+                    b_putf(&sb, "static mochi_val __shim_%s(int argc, mochi_val *argv, void *env) {\n", n->fname);
+                    b_put(&sb, "    (void)env;\n");
+                    b_putf(&sb, "    struct %s *o = (struct %s *)CMC_ALLOC(sizeof(struct %s));\n",
+                           ctor_shape, ctor_shape, ctor_shape);
+                    b_putf(&sb, "    %s((struct %s *)o", ctor, ctor_shape);
+                    for (int i = 0; i < cn; i++) {
+                        CmcType pt = (ci >= 0) ? em->cl_ctor_pt[ci][i] : CT_DOUBLE;
+                        b_put(&sb, ", ");
+                        if (pt == CT_STR)
+                            b_putf(&sb, "(argc > %d ? mochi_str_or_empty(argv[%d]) : \"\")", i, i);
+                        else if (pt == CT_OBJ)
+                            b_putf(&sb, "(argc > %d && argv[%d].p ? (struct %s *)argv[%d].p : NULL)", i, i, sn, i);
+                        else if (pt == CT_BOOL)
+                            b_putf(&sb, "(argc > %d ? mochi_val_bool(argv[%d]) : 0)", i, i);
+                        else if (pt == CT_MOCHI_VAL)
+                            b_putf(&sb, "(argc > %d ? argv[%d] : mochi_undef())", i, i);
+                        else
+                            b_putf(&sb, "(argc > %d ? mochi_val_num(argv[%d]) : 0)", i, i);
+                    }
+                    b_put(&sb, ");\n");
+                    b_put(&sb, "    return mochi_obj_box(o);\n");
+                    b_put(&sb, "}\n");
+                    b_put(&em->fn_extra, sb.s);
+                    free(sb.s);
+                }
             }
         }
     free(fnames);
