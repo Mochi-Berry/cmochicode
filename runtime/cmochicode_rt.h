@@ -972,6 +972,16 @@ static inline int mochi_array_index_of(mochi_array *a, double v) {
         if (a->items[i].t == 0 && mochi_val_num(a->items[i]) == v) return i;
     return -1;
 }
+/* JS indexOf uses === (strict) per element, so a string/bool/object argument
+ * must be compared by tag+value, never coerced to a number. */
+static inline int mochi_array_index_of_val(mochi_array *a, mochi_val v) {
+    for (int i = 0; i < a->len; i++)
+        if (mochi_val_strict_eq(a->items[i], v)) return i;
+    return -1;
+}
+static inline int mochi_array_includes_val(mochi_array *a, mochi_val v) {
+    return mochi_array_index_of_val(a, v) >= 0;
+}
 static inline int mochi_array_includes(mochi_array *a, double v) {
     return mochi_array_index_of(a, v) >= 0;
 }

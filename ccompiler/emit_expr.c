@@ -750,17 +750,18 @@ EStr emit_bin(Emit *em, CmcNode *n) {
         case TK_SHR: b_putf(&b, "(%s >> %s)", l.code, r.code); return estr(b.s, CT_INT, 0, 0, NULL);
         case TK_SHRU: b_putf(&b, "((unsigned)%s >> %s)", l.code, r.code); return estr(b.s, CT_INT, 0, 0, NULL);
         case TK_ANDAND: case TK_OROR: {
-            /* JS returns an operand, not a coerced boolean. Coerce both sides
-             * for the C truth test, but keep a boxed/dynamic result type so a
-             * following member read stays on the runtime-value path. */
-            Buf lb, rb; b_init(&lb); b_init(&rb);
-            co_bool(em, &lb, l); co_bool(em, &rb, r);
-            CmcType rt = CT_BOOL;
-            if (l.type == CT_MOCHI_VAL || r.type == CT_MOCHI_VAL ||
-                (l.type != r.type && (l.type == CT_OBJ || r.type == CT_OBJ ||
-                                      l.type == CT_STR || r.type == CT_STR)))
-                rt = CT_MOCHI_VAL;
-            if (rt == CT_BOOL) {
+                    /* JS returns an operand, not a coerced boolean. Coerce both sides
+                     * for the C truth test, but keep a boxed/dynamic result type so a
+                     * following member read stays on the runtime-value path.
+                     * The plain C `&&`/`||` path is only safe when BOTH sides are
+                     * booleans: `3 && 5` is 3 in JS, never `true`. */
+                    int both_bool = (l.type == CT_BOOL && r.type == CT_BOOL);
+                    Buf lb, rb; b_init(&lb); b_init(&rb);
+                    co_bool(em, &lb, l); co_bool(em, &rb, r);
+                    CmcType rt = CT_BOOL;
+                    if (!both_bool)
+                        rt = CT_MOCHI_VAL;
+                    if (rt == CT_BOOL) {
                 const char *op = n->op == TK_ANDAND ? "&&" : "||";
                 b_putf(&b, "((%s) %s (%s))", lb.s, op, rb.s);
             } else {
@@ -973,7 +974,24 @@ static void emit_member_assign(Emit *em, Buf *b, EStr o, const char *prop, EStr 
  * element type of `arr` (a string array stays a string array). */
 CmcType cmc_expr_elem_type(Emit *em, CmcNode *n) {
     if (!n) return CT_UNKNOWN;
-    if (n->kind == N_ARR && n->nelems > 0) return cmc_type_of(em->ctx, &em->env, n->elems[0]);
+    if (n->kind == N_ARR && n->nelems > 0) {
+        /* Element type is the common type of ALL members, not just the first:
+         * `[1,2,3]` stays CT_INT and `["a","b"]` stays CT_STR (existing
+         * behaviour), but a mixed literal like `[1,"two"]` is a *dynamic*
+         * array — its higher-order callbacks must receive the tagged mochi_val,
+         * never the first element's concrete C type (which silently coerces
+         * "two"→0 via mochi_val_num). */
+        CmcType t0 = cmc_type_of(em->ctx, &em->env, n->elems[0]);
+        int all_same = 1, all_num = 1;
+        for (int i = 1; i < n->nelems; i++) {
+            CmcType ti = cmc_type_of(em->ctx, &em->env, n->elems[i]);
+            if (ti != t0) all_same = 0;
+            if (!cmc_is_numeric(ti)) all_num = 0;
+        }
+        if (all_same) return t0;
+        if (all_num) return CT_DOUBLE;
+        return CT_MOCHI_VAL;
+    }
     if (n->kind == N_IDENT) {
         CmcSym *s = cmc_env_lookup(&em->env, n->name);
         if (s && s->type == CT_ARR) return s->elem_type;
@@ -2375,10 +2393,18 @@ EStr emit_call(Emit *em, CmcNode *n) {
         return estr(b.s, rt, 0, rt == CT_STR ? 1 : 0, NULL);
     }
     /* the callee is itself a call returning a boxed function: (f())() */
-    if (callee->kind == N_CALL) {
-        EStr fnv = emit_call(em, callee);
-        return emit_stored_fn_call(em, n, fnv);
-    }
+        if (callee->kind == N_CALL) {
+            EStr fnv = emit_call(em, callee);
+            return emit_stored_fn_call(em, n, fnv);
+        }
+        /* a function/arrow expression called inline: (function(){...})(args).
+         * Lower the callee to a boxed first-class function and call that box;
+         * the generic tail fallback used to emit `mochi_fn_box_n(...)(...)`
+         * which is not C. */
+        if (callee && (callee->kind == N_ARROW || callee->kind == N_FUNC)) {
+            EStr fnv = emit_expr(em, callee);
+            return emit_stored_fn_call(em, n, fnv);
+        }
     if (callee->kind == N_IDENT) {
         const char *nm = callee->name;
         /* CommonJS require() and dynamic import() resolve to a module object. */
@@ -2770,16 +2796,47 @@ EStr emit_call(Emit *em, CmcNode *n) {
                                  * Object.assign: the shape's runtime helpers, not a dyn call. */
                                 if (m->obj && m->obj->kind == N_IDENT && m->obj->name &&
                                     strcmp(m->obj->name, "Object") == 0 && n->nargs >= 1) {
-                                    if (strcmp(prop, "assign") == 0 && n->nargs == 2) {
+                                    if (strcmp(prop, "assign") == 0 && n->nargs >= 2) {
                                         EStr tgt = emit_expr(em, n->args[0]);
-                                        EStr src = emit_expr(em, n->args[1]);
-                                        if (tgt.type == CT_OBJ && src.type == CT_OBJ && tgt.struct_name && src.struct_name) {
-                                            emit_assign_helper(em, src.struct_name, tgt.struct_name);
-                                            Buf ab; b_init(&ab);
-                                            b_putf(&ab, "%s_into_%s(%s, %s)", src.struct_name, tgt.struct_name, tgt.code, src.code);
-                                            return estr(ab.s, CT_ARR, 0, 1, NULL);
+                                        /* two shaped objects: the static per-shape helper copies
+                                         * src's fields straight into tgt's struct (mutates and
+                                         * returns tgt), which is what JS Object.assign does. */
+                                        if (n->nargs == 2) {
+                                            EStr src = emit_expr(em, n->args[1]);
+                                            if (tgt.type == CT_OBJ && src.type == CT_OBJ && tgt.struct_name && src.struct_name) {
+                                                emit_assign_helper(em, src.struct_name, tgt.struct_name);
+                                                Buf ab; b_init(&ab);
+                                                b_putf(&ab, "%s_into_%s(%s, %s)", src.struct_name, tgt.struct_name, tgt.code, src.code);
+                                                return estr(ab.s, CT_ARR, 0, 1, NULL);
+                                            }
                                         }
-                                        fprintf(stderr, "cmochi: warning: Object.assign needs two shaped objects\n");
+                                        /* fallback (3+ sources, or a non-shaped target): build a
+                                         * fresh dynamic object and copy each statically-shaped
+                                         * source's fields in order (later sources win); boxed
+                                         * sources are skipped (their shape is unknown here). */
+                                        if (tgt.type == CT_OBJ && tgt.struct_name) {
+                                            const char *cn = tmp_name(em, "__asg");
+                                            Buf ab; b_init(&ab);
+                                            b_putf(&ab, "mochi_val %s = cmochi_undefined(\"assign\");", cn);
+                                            e_preline(em, ab.s); free(ab.s);
+                                            for (int ai = 1; ai < n->nargs; ai++) {
+                                                EStr src = emit_expr(em, n->args[ai]);
+                                                if (src.type != CT_OBJ || !src.struct_name) continue;
+                                                for (int f = 0; f < 64; f++) {
+                                                    const char *fn = cmc_struct_field_name_n(src.struct_name, f);
+                                                    if (!fn) break;
+                                                    Buf fx; b_init(&fx);
+                                                    b_putf(&fx, "%s->%s", src.code, cmc_field_ident(fn));
+                                                    char *bx = dk_box(cmc_struct_field_kind(src.struct_name, fn), fx.s);
+                                                    Buf set; b_init(&set);
+                                                    b_putf(&set, "mochi_val_set(%s, \"%s\", %s);", cn, fn, bx);
+                                                    e_preline(em, set.s);
+                                                    free(set.s); free(bx); free(fx.s);
+                                                }
+                                            }
+                                            return estr(cn, CT_MOCHI_VAL, 0, 0, NULL);
+                                        }
+                                        fprintf(stderr, "cmochi: warning: Object.assign target is not a shaped object\n");
                                         return estr("0", CT_UNKNOWN, 0, 0, NULL);
                                     }
                                     if (strcmp(prop, "keys") == 0 || strcmp(prop, "values") == 0 ||
@@ -3121,14 +3178,29 @@ EStr emit_call(Emit *em, CmcNode *n) {
             } else if (strcmp(prop, "length") == 0) {
                 b_putf(&b, "(int)(%s%slen)", o.code, o.ptr ? "->" : ".");
             } else if (strcmp(prop, "indexOf") == 0) {
-                Buf v; b_init(&v); co_num(em, &v, args[0]);
-                b_putf(&b, "mochi_array_index_of(%s, %s)", o.code, v.s);
-                free(v.s);
-            } else if (strcmp(prop, "includes") == 0) {
-                Buf v; b_init(&v); co_num(em, &v, args[0]);
-                b_putf(&b, "mochi_array_includes(%s, %s)", o.code, v.s);
-                free(v.s);
-                t = CT_BOOL;
+                            /* JS indexOf compares with === per element: a number keeps the
+                             * fast path, anything non-numeric must be compared as a tagged
+                             * value, never coerced (atof("two") would search for 0). */
+                            if (n->nargs > 0 && cmc_is_numeric(args[0].type)) {
+                                Buf v; b_init(&v); co_num(em, &v, args[0]);
+                                b_putf(&b, "mochi_array_index_of(%s, %s)", o.code, v.s);
+                                free(v.s);
+                            } else {
+                                Buf v; b_init(&v); co_box(&v, args[0]);
+                                b_putf(&b, "mochi_array_index_of_val(%s, %s)", o.code, v.s);
+                                free(v.s);
+                            }
+                        } else if (strcmp(prop, "includes") == 0) {
+                            if (n->nargs > 0 && cmc_is_numeric(args[0].type)) {
+                                Buf v; b_init(&v); co_num(em, &v, args[0]);
+                                b_putf(&b, "mochi_array_includes(%s, %s)", o.code, v.s);
+                                free(v.s);
+                            } else {
+                                Buf v; b_init(&v); co_box(&v, args[0]);
+                                b_putf(&b, "mochi_array_includes_val(%s, %s)", o.code, v.s);
+                                free(v.s);
+                            }
+                            t = CT_BOOL;
             } else if (strcmp(prop, "slice") == 0) {
                 Buf stv; b_init(&stv);
                 if (n->nargs > 0) co_int(&stv, args[0]); else b_put(&stv, "0");

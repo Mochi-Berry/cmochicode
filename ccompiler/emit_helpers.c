@@ -132,7 +132,7 @@ void co_str(Emit *em, Buf *b, EStr e) {
 void co_bool(Emit *em, Buf *b, EStr e) {
     if (e.type == CT_MOCHI_VAL || cmc_is_val_code(e.code)) b_putf(b, "mochi_val_bool(%s)", e.code);
     else if (e.type == CT_STR) b_putf(b, "(%s[0] != 0)", e.code);
-    else if (e.type == CT_ARR) b_putf(b, "((%s)->len > 0)", e.code);
+    else if (e.type == CT_ARR) b_putf(b, "((%s) != NULL)", e.code);
     else if (e.type == CT_OBJ) b_putf(b, "(%s != NULL)", e.code);
     else if (e.type == CT_DOUBLE)
         /* A double can be NaN, which is falsy in JS but `NaN != 0` is true in

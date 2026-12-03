@@ -163,6 +163,100 @@ static int var_needs_mochi(Emit *em, const char *name) {
     return em->cur_fn && em->cur_fn->body && dyn_assign_scan(em->cur_fn->body, name);
 }
 
+/* Does this destructuring pattern contain a nested object/array pattern? */
+static int destruct_has_nested(CmcNode *pat) {
+    if (pat->kind == N_DESTRUCT_OBJ) {
+        for (int j = 0; j < pat->ndpat; j++) {
+            CmcNode *val = pat->dpat_vals[j];
+            if (val && val->kind == N_ASSIGN) val = val->lhs;
+            if (val && (val->kind == N_DESTRUCT_OBJ || val->kind == N_DESTRUCT_ARR)) return 1;
+        }
+    } else if (pat->kind == N_DESTRUCT_ARR) {
+        for (int j = 0; j < pat->nelems; j++) {
+            CmcNode *el = pat->elems[j];
+            if (el && (el->kind == N_DESTRUCT_OBJ || el->kind == N_DESTRUCT_ARR)) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Extract `src[key]` as a boxed mochi_val, mirroring the flat destructure
+ * field-type dispatch (numeric/str/bool fields are boxed directly). */
+static EStr destruct_extract(Emit *em, EStr src, const char *key) {
+    if (src.struct_name && !strcmp(src.struct_name, "CmcModule")) {
+        Buf b; b_init(&b);
+        b_putf(&b, "mochi_module_get(%s, \"%s\")", src.code, key);
+        return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+    }
+    if (src.struct_name) {
+        const char *ft = cmc_struct_field_type(src.struct_name, key);
+        if (ft && (!strcmp(ft, "int") || !strcmp(ft, "int64_t") || !strcmp(ft, "double") ||
+                   !strcmp(ft, "short") || !strcmp(ft, "long"))) {
+            Buf b; b_init(&b);
+            b_putf(&b, "mochi_num((double)(%s->%s))", src.code, cmc_field_ident(key));
+            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+        }
+        if (ft && !strcmp(ft, "const char *")) {
+            Buf b; b_init(&b);
+            b_putf(&b, "mochi_str(%s->%s)", src.code, cmc_field_ident(key));
+            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+        }
+        Buf b; b_init(&b);
+        b_putf(&b, "mochi_val_get(mochi_obj_box(%s), \"%s\")", src.code, key);
+        return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+    }
+    Buf b; b_init(&b);
+    b_putf(&b, "mochi_val_get(%s, \"%s\")", src.code, key);
+    return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+}
+
+/* Recursive destructuring binding: emit statements that bind every identifier
+ * leaf of `pat` from `src`. Nested object/array patterns recurse via a temp. */
+static void emit_destruct_pattern(Emit *em, CmcNode *pat, EStr src) {
+    if (pat->kind == N_DESTRUCT_OBJ) {
+        for (int j = 0; j < pat->ndpat; j++) {
+            const char *key = pat->dpat_keys[j]->str;
+            CmcNode *val = pat->dpat_vals[j];
+            CmcNode *dv = NULL;
+            if (val && val->kind == N_ASSIGN) { dv = val->rhs; val = val->lhs; }
+            if (!val) continue;
+            if (val->kind == N_IDENT) {
+                EStr ex = destruct_extract(em, src, key);
+                /* the decl pre-pass does not walk nested patterns, so declare
+                 * the binding here (boxed) before assigning it */
+                if (!cmc_env_lookup(&em->env, val->name))
+                    e_linef(em, "mochi_val %s;", val->name);
+                cmc_env_decl(&em->env, val->name, CT_MOCHI_VAL, SYM_LOCAL);
+                e_linef(em, "%s = %s;", val->name, ex.code);
+                if (dv) {
+                    EStr dvv = emit_expr(em, dv);
+                    Buf db; b_init(&db); co_box(&db, dvv);
+                    e_linef(em, "if (mochi_val_is_undef(%s)) %s = %s;", val->name, val->name, db.s);
+                    free(db.s);
+                }
+            } else if (val->kind == N_DESTRUCT_OBJ || val->kind == N_DESTRUCT_ARR) {
+                EStr ex = destruct_extract(em, src, key);
+                const char *tn = tmp_name(em, "__nst");
+                e_linef(em, "mochi_val %s = %s;", tn, ex.code);
+                emit_destruct_pattern(em, val, estr(tn, CT_MOCHI_VAL, 0, 0, NULL));
+            }
+        }
+    } else if (pat->kind == N_DESTRUCT_ARR) {
+        for (int j = 0; j < pat->nelems; j++) {
+            CmcNode *el = pat->elems[j];
+            if (!el) continue;
+            if (el->kind == N_IDENT) {
+                cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_LOCAL);
+                e_linef(em, "%s = mochi_array_get(%s, %d);", el->name, src.code, j);
+            } else if (el->kind == N_DESTRUCT_OBJ || el->kind == N_DESTRUCT_ARR) {
+                const char *tn = tmp_name(em, "__nst");
+                e_linef(em, "mochi_val %s = mochi_array_get(%s, %d);", tn, src.code, j);
+                emit_destruct_pattern(em, el, estr(tn, CT_MOCHI_VAL, 0, 0, NULL));
+            }
+        }
+    }
+}
+
 void emit_var_decl(Emit *em, CmcNode *n) {
     for (int i = 0; i < n->nstmts; i++) {
         CmcNode *d = n->stmts[i];
@@ -216,6 +310,17 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                 else b_putf(&r, "(%s)", e.code);
                 e_linef(em, "%s = %s;", target->name, r.s);
                 free(r.s);
+                continue;
+            }
+            /* Recursive destructuring: `const { a: { b } } = o` binds nested
+             * patterns by extracting the parent key into a temp and recursing.
+             * Only used when the pattern actually contains a nested pattern;
+             * flat patterns keep the existing typed fast path below. */
+            if ((target->kind == N_DESTRUCT_OBJ || target->kind == N_DESTRUCT_ARR) &&
+                destruct_has_nested(target)) {
+                EStr src = d->rhs ? emit_expr(em, d->rhs) : estr("mochi_null()", CT_MOCHI_VAL, 0, 0, NULL);
+                flush_pre(em);
+                emit_destruct_pattern(em, target, src);
                 continue;
             }
             if (target->kind == N_DESTRUCT_OBJ || target->kind == N_DESTRUCT_ARR) {
