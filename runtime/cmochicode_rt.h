@@ -309,6 +309,34 @@ static void cmc_flat_into(mochi_array *dst, mochi_val v, int depth) {
 }
 static mochi_val mochi_val_get(mochi_val v, const char *k);
 static mochi_val mochi_num_tofixed_shim(int argc, mochi_val *argv, void *env);
+/* Promise combinators under the synchronous-thenable model used by this
+ * backend: Promise.resolve(v) lowers to v itself and `.then(cb)` calls
+ * cb(value) immediately (emit_expr.c), so Promise.all([p1,p2]) must resolve
+ * to the array [p1,p2] — a real Promise object would never be inspected by
+ * the synchronous .then. race/any take the first element; allSettled wraps
+ * every element in {status:"fulfilled", value:v}. */
+static mochi_val mochi_promise_all(mochi_val iter) {
+    if (mochi_val_is_array(iter)) return iter;
+    return mochi_arr_box(mochi_array_new());   /* non-array iterable: empty */
+}
+static mochi_val mochi_promise_first(mochi_val iter) {
+    if (mochi_val_is_array(iter)) {
+        mochi_array *a = mochi_arr_or_empty(iter);
+        if (a->len > 0) return mochi_array_get(a, 0);
+    }
+    return mochi_undef();
+}
+static mochi_val mochi_promise_all_settled(mochi_val iter) {
+    mochi_array *a = mochi_val_is_array(iter) ? mochi_arr_or_empty(iter) : NULL;
+    mochi_array *out = mochi_array_new();
+    for (int i = 0; a && i < a->len; i++) {
+        CmcModule *m = mochi_module_new();
+        mochi_module_set(m, "status", mochi_str("fulfilled"));
+        mochi_module_set(m, "value", mochi_array_get(a, i));
+        mochi_array_push(out, mochi_obj_box(m));
+    }
+    return mochi_arr_box(out);
+}
 static mochi_val mochi_invoke(mochi_val fn, mochi_val self, int argc, mochi_val *argv) {
     mochi_push_this(self);
     mochi_val r = mochi_call(fn, argc, argv);
@@ -367,6 +395,16 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
                     }
                 return mochi_bool(0);
             }
+        }
+        if (!strcmp(nm, "Promise")) {
+            /* the static combinators resolve to plain values under the
+             * synchronous-thenable model (see the helpers above) */
+            if (!strcmp(k, "resolve") && argc >= 1) return argv[0];
+            if (!strcmp(k, "reject") && argc >= 1) return mochi_undef();
+            if (!strcmp(k, "all") && argc >= 1) return mochi_promise_all(argv[0]);
+            if (!strcmp(k, "race") && argc >= 1) return mochi_promise_first(argv[0]);
+            if (!strcmp(k, "any") && argc >= 1) return mochi_promise_first(argv[0]);
+            if (!strcmp(k, "allSettled") && argc >= 1) return mochi_promise_all_settled(argv[0]);
         }
         if (!strcmp(nm, "Reflect")) {
             if (!strcmp(k, "has") && argc >= 2) {
@@ -2095,7 +2133,7 @@ static mochi_val mochi_str_m_to_string(int argc, mochi_val *argv, void *env) {
   * single lowering for both: a boxed method for every name the runtime can
   * dispatch, silent undefined otherwise. The box re-enters mochi_dyn_call at
   * call time, so a captured method runs the same code as the direct call. */
- typedef struct { char *name; } CmcMethEnv;
+ typedef struct { const char *name; } CmcMethEnv;
  static mochi_val cmc_meth_shim(int argc, mochi_val *argv, void *env) {
      CmcMethEnv *e = (CmcMethEnv *)env;
      /* An unbound prototype method: the receiver is the call-time `this`
