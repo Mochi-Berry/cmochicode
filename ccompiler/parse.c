@@ -3,12 +3,14 @@
  * Produces AST nodes allocated in the bump arena.
  */
 #include "cmochi.h"
+#include <stdarg.h>
 
 typedef struct {
     CmcLexer  lx;
     CmcToken  cur;
     CmcArena *arena;
     int       err;
+    CmcCtx   *ctx;
     /* parse-time table of const string bindings: lets `{ [k]: v }` name a
      * real field when k is a compile-time constant string. */
     const char *cs_name[64];
@@ -27,10 +29,33 @@ static CmcNode *new_node(Parser *p, CmcNodeKind k) {
 static void next(Parser *p) { p->cur = cmc_lex_next(&p->lx); }
 static int check(Parser *p, CmcTokKind k) { return p->cur.kind == k; }
 static int accept(Parser *p, CmcTokKind k) { if (check(p, k)) { next(p); return 1; } return 0; }
+
+/* Report a parse error to stderr (as before) AND record the FIRST one in
+ * ctx->errbuf so the JS-facing compile() can surface it instead of throwing
+ * an empty message. The stderr diagnostics are kept for CLI/debug users. */
+static void parser_err(Parser *p, const char *fmt, ...)
+{
+    va_list ap;
+    p->err = 1;
+    fprintf(stderr, "cmochi:%d:%d: ", p->cur.line, p->cur.col);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    if (p->ctx && p->ctx->errbuf[0] == '\0') {
+        size_t off = (size_t)snprintf(p->ctx->errbuf, sizeof p->ctx->errbuf,
+                                      "%d:%d: ", p->cur.line, p->cur.col);
+        if (off < sizeof p->ctx->errbuf) {
+            va_start(ap, fmt);
+            vsnprintf(p->ctx->errbuf + off, sizeof p->ctx->errbuf - off, fmt, ap);
+            va_end(ap);
+        }
+    }
+}
+
 static void expect(Parser *p, CmcTokKind k) {
     if (!accept(p, k)) {
-        fprintf(stderr, "cmochi:%d:%d: expected token %d, got %d\n", p->cur.line, p->cur.col, k, p->cur.kind);
-        p->err = 1;
+        parser_err(p, "expected token %d, got %d", k, p->cur.kind);
     }
 }
 
@@ -86,8 +111,7 @@ static int peek_accessor(Parser *p, int *is_setter) {
 }
 static void expect_word(Parser *p, const char *w) {
     if (!accept_word(p, w)) {
-        fprintf(stderr, "cmochi:%d:%d: expected '%s', got %d\n", p->cur.line, p->cur.col, w, p->cur.kind);
-        p->err = 1;
+        parser_err(p, "expected '%s', got %d", w, p->cur.kind);
     }
 }
 
@@ -470,8 +494,7 @@ static CmcNode *parse_primary(Parser *p) {
             return n;
         }
         default: {
-            fprintf(stderr, "cmochi:%d:%d: unexpected token %d in expression\n", p->cur.line, p->cur.col, k);
-            p->err = 1;
+            parser_err(p, "unexpected token %d in expression", k);
             next(p);
             CmcNode *n = new_node(p, N_NUM); n->num = 0;
             return n;
@@ -807,8 +830,7 @@ static CmcNode *parse_binding_target(Parser *p) {
         n->dpat_keys = keys; n->dpat_vals = vals; n->ndpat = cnt;
         return n;
     }
-    fprintf(stderr, "cmochi:%d:%d: expected binding target\n", p->cur.line, p->cur.col);
-    p->err = 1;
+    parser_err(p, "expected binding target");
     next(p);
     CmcNode *n = new_node(p, N_IDENT); n->name = "_";
     return n;
@@ -1219,7 +1241,9 @@ CmcNode *cmc_parse(CmcCtx *ctx, const char *src, size_t len) {
     memset(&p, 0, sizeof p);
     cmc_lex_init(&p.lx, src, len, ctx->arena);
     p.arena = ctx->arena;
+    p.ctx = ctx;
     p.err = 0;
+    ctx->errbuf[0] = '\0';
     next(&p);
     CmcNode *prog = new_node(&p, N_PROGRAM);
     int cap = 8, cnt = 0;
