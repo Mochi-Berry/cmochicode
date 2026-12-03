@@ -1,0 +1,29 @@
+{
+  "name": "cmochicode",
+  "version": "0.1.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": [
+      "cmochicode.h",
+      "cmochicode_abi.h"
+    ]
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/cmochicode_x86_64.dll"
+    }
+  },
+  "sources": [
+    "src/cmochicode.c"
+  ],
+  "exports": [
+    "compile",
+    "compileFile",
+    "version"
+  ],
+  "requires_native": [],
+  "abi_version": "MBC1"
+}
