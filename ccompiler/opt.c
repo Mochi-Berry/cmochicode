@@ -385,9 +385,15 @@ static int stmt_kills_lits(CmcNode *s) {
     case N_DESTRUCT_OBJ: case N_DESTRUCT_ARR:
         return 1;
     case N_EXPRSTMT: return contains_call(s->lhs);
-    default: return 0;
+        /* `outer: for (...)` / `label: { ... }` is a WRAPPER: its side effect (the
+         * loop, the block) lives in s->stmt, so matching on the wrapper alone reads
+         * as "harmless" and a `var n = 0` before a labelled loop would survive into
+         * the statement AFTER the loop — printing a literal 0 for a variable the
+         * loop increments. Recurse so any labelled control flow kills the track. */
+        case N_LABELED: return stmt_kills_lits(s->stmt);
+        default: return 0;
+        }
     }
-}
 
 /* Substitute known literals into reads. An assignment's left-hand side is a
  * store, so it is never rewritten; `x++` reads AND writes x, so it is left
