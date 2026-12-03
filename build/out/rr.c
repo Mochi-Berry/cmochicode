@@ -19,36 +19,30 @@ static mochi_val cmochi_undefined(const char *name) {
     return mochi_obj_box(m);
 }
 
-static mochi_array * __cmc_fn_0(int has_x, mochi_val x) ;
-
 static mochi_val arr;
-    static mochi_array * __cmc_fn_0(int has_x, mochi_val x) {
-        return mochi_array_lit((mochi_val[]){x, mochi_num((double)((mochi_val_num(x) * 10)))}, 2);
-    }
-
-static mochi_array * __cmc_fn_0(int has_x, mochi_val x);
-static mochi_val __shim___cmc_fn_0(int argc, mochi_val *argv, void *env) {
-    (void)argc; (void)env;
-    mochi_array * __r = __cmc_fn_0((argc > 0 ? 1 : 0), (argc > 0 ? argv[0] : mochi_undef()));
-    return mochi_arr_box(__r);
-}
 
 int main(void) {
-double __arg0 = 255->toString(16);
+const char * __arg0 = mochi_num_tostring_radix(255, (int)(16));
     (fprintf(stdout, "%s\n", __arg0));
     (void)(0);
-double __arg1 = 10->toString(2);
+const char * __arg1 = mochi_num_tostring_radix(10, (int)(2));
     (fprintf(stdout, "%s\n", __arg1));
     (void)(0);
-double __arg2 = 255->toString(8);
+const char * __arg2 = mochi_num_tostring_radix(255, (int)(8));
     (fprintf(stdout, "%s\n", __arg2));
     (void)(0);
-double __arg3 = 15->toString(16)->toUpperCase();
+const char * __arg3 = mochi_toupper(mochi_num_tostring_radix(15, (int)(16)));
     (fprintf(stdout, "%s\n", __arg3));
     (void)(0);
-    arr = mochi_num((double)(0));
-const char * __arg4 = mochi_array_join(mochi_arr_or_empty(arr), ",");
-    (fprintf(stdout, "%s\n", __arg4));
+ mochi_array *__out5 = mochi_array_new();
+ for (size_t __i4 = 0; __i4 < (mochi_array_lit((mochi_val[]){mochi_num((double)(1)), mochi_num((double)(2))}, 2))->len; __i4++) {
+     int x = (int)mochi_val_num((mochi_array_lit((mochi_val[]){mochi_num((double)(1)), mochi_num((double)(2))}, 2))->items[__i4]);
+     mochi_array *__fm5 = (mochi_array_lit((mochi_val[]){mochi_num((double)(x)), mochi_num((double)((x * 10)))}, 2));
+     for (size_t __fk = 0; __fk < __fm5->len; __fk++) mochi_array_push(__out5, __fm5->items[__fk]);
+ }
+    arr = mochi_arr_box(__out5);
+const char * __arg6 = mochi_array_join(mochi_arr_or_empty(arr), ",");
+    (fprintf(stdout, "%s\n", __arg6));
     (void)(0);
 return 0;
 }

@@ -262,12 +262,17 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
         return estr(b.s, t, 0, (t == CT_OBJ || t == CT_ARR) ? 1 : 0, inner_sn);
     }
     /* numeric receiver: a double is not a struct, so `x.toFixed` cannot be a
-         * field. Number.prototype methods are served by the runtime instead. */
-        if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
-                && prop && !strcmp(prop, "toFixed")) {
-            return estr("mochi_fn_box_n(mochi_num_tofixed_shim, NULL, \"toFixed\")",
-                              CT_MOCHI_VAL, 0, 0, NULL);
-        }
+             * field. Number.prototype methods are served by the runtime instead. */
+            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                    && prop && !strcmp(prop, "toFixed")) {
+                return estr("mochi_fn_box_n(mochi_num_tofixed_shim, NULL, \"toFixed\")",
+                                  CT_MOCHI_VAL, 0, 0, NULL);
+            }
+            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                    && prop && !strcmp(prop, "toString")) {
+                return estr("mochi_fn_box_n(mochi_num_tostring_shim, NULL, \"toString\")",
+                                  CT_MOCHI_VAL, 0, 0, NULL);
+            }
         Buf b; b_init(&b);
         member_base(em, &b, o);
         b_put(&b, cmc_field_ident(prop));
@@ -2504,8 +2509,9 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
                     result_is_mochi = 1;   /* the found element is a tagged value */
     } else {
         char outv[32]; snprintf(outv, sizeof outv, "__out%d", em->tmp);
-        char acc[32];  snprintf(acc,  sizeof acc,  "__acc%d", em->tmp);
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0) {
+                char acc[32];  snprintf(acc,  sizeof acc,  "__acc%d", em->tmp);
+                if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+                    strcmp(prop, "flatMap") == 0) {
             b_putf(&out_loop, "%smochi_array *%s = mochi_array_new();\n", ind, outv);
             b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
             b_putf(&out_loop, elem_init.s, ind, pname, o.code, li);
@@ -2555,6 +2561,20 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
                 b_putf(&bodyc, "%s    mochi_array_push(%s, %s);\n", ind, outv, bodyexpr);
             else
                 b_putf(&bodyc, "%s    mochi_array_push(%s, mochi_num((double)(%s)));\n", ind, outv, bodyexpr);
+        } else if (strcmp(prop, "flatMap") == 0) {
+            /* JS flatMap: each callback result that is an array is spliced in
+             * one level (not wrapped as a single element like `map`). */
+            if (btype == CT_ARR) {
+                char fb[32]; snprintf(fb, sizeof fb, "__fm%d", em->tmp); em->tmp++;
+                b_putf(&bodyc, "%s    mochi_array *%s = (%s);\n", ind, fb, bodyexpr);
+                b_putf(&bodyc, "%s    for (size_t __fk = 0; __fk < %s->len; __fk++) mochi_array_push(%s, %s->items[__fk]);\n",
+                        ind, fb, outv, fb);
+            } else if (btype == CT_STR)
+                b_putf(&bodyc, "%s    mochi_array_push(%s, mochi_str((%s)));\n", ind, outv, bodyexpr);
+            else if (btype == CT_MOCHI_VAL || cmc_is_val_code(bodyexpr))
+                b_putf(&bodyc, "%s    mochi_array_push(%s, %s);\n", ind, outv, bodyexpr);
+            else
+                b_putf(&bodyc, "%s    mochi_array_push(%s, mochi_num((double)(%s)));\n", ind, outv, bodyexpr);
         } else if (strcmp(prop, "filter") == 0) {
             b_putf(&bodyc, "%s    if (%s) mochi_array_push(%s, (%s)->items[%s]);\n", ind, bodyexpr, outv, o.code, li);
         } else {
@@ -2563,7 +2583,8 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
         b_put(&out_loop, bodyc.s);
         b_putf(&out_loop, "%s}\n", ind);
         free(bodyc.s);
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0)
+        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+            strcmp(prop, "flatMap") == 0)
             result_name = cmc_arena_strndup(em->ctx->arena, outv, strlen(outv));
         else {
             result_name = cmc_arena_strndup(em->ctx->arena, acc, strlen(acc));
@@ -2578,7 +2599,8 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
     b_put(&em->pre, out_loop.s);
     free(out_loop.s);
     if (result_name) {
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0)
+        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+            strcmp(prop, "flatMap") == 0)
             return estr(result_name, CT_ARR, 0, 1, NULL);
         if (result_is_bool) return estr(result_name, CT_BOOL, 0, 0, NULL);
         if (result_is_mochi) return estr(result_name, CT_MOCHI_VAL, 0, 0, NULL);
@@ -3514,10 +3536,25 @@ EStr emit_call(Emit *em, CmcNode *n) {
                             b_put(&dg, ab.s); free(ab.s);
                         } else b_put(&dg, "0");
                         Buf b; b_init(&b);
-                        b_putf(&b, "mochi_num_fixed(%s, (int)(%s))", nb.s, dg.s);
-                        free(nb.s); free(dg.s);
-                        return estr(b.s, CT_STR, 0, 1, NULL);
-                    }
+                                                b_putf(&b, "mochi_num_fixed(%s, (int)(%s))", nb.s, dg.s);
+                                                free(nb.s); free(dg.s);
+                                                return estr(b.s, CT_STR, 0, 1, NULL);
+                                            }
+                                            /* numeric receiver + Number.prototype.toString(radix) */
+                                            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                                                        && strcmp(prop, "toString") == 0) {
+                                                Buf nb; b_init(&nb); co_num(em, &nb, o);
+                                                Buf rd; b_init(&rd);
+                                                if (n->nargs > 0) {
+                                                    EStr a = emit_expr(em, n->args[0]);
+                                                    Buf ab; b_init(&ab); co_num(em, &ab, a);
+                                                    b_put(&rd, ab.s); free(ab.s);
+                                                } else b_put(&rd, "10");
+                                                Buf b; b_init(&b);
+                                                b_putf(&b, "mochi_num_tostring_radix(%s, (int)(%s))", nb.s, rd.s);
+                                                free(nb.s); free(rd.s);
+                                                return estr(b.s, CT_STR, 0, 1, NULL);
+                                            }
         if (o.type == CT_STR && n->nargs >= 2 && strcmp(prop, "replace") == 0) {
                     EStr pat = emit_expr(em, n->args[0]);
                     EStr rep = emit_expr(em, n->args[1]);
@@ -3579,7 +3616,7 @@ EStr emit_call(Emit *em, CmcNode *n) {
             (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
              strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
              strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
-                          strcmp(prop, "find") == 0 || strcmp(prop, "findIndex") == 0)) {
+                          strcmp(prop, "find") == 0 || strcmp(prop, "findIndex") == 0 || strcmp(prop, "flatMap") == 0)) {
                          return emit_arr_higher(em, n, prop, o);
                     }
                     /* object shorthand method call: inline the lifted static fn */
@@ -3892,10 +3929,10 @@ EStr emit_call(Emit *em, CmcNode *n) {
                 b_putf(&b, "mochi_array_reverse(%s)", o.code);
                 t = CT_ARR;
             } else if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
-                       strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
-                       strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
-                       strcmp(prop, "find") == 0) {
-                EStr r = emit_arr_higher(em, n, prop, o);
+                                   strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
+                                   strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
+                                   strcmp(prop, "find") == 0 || strcmp(prop, "flatMap") == 0) {
+                            EStr r = emit_arr_higher(em, n, prop, o);
                 free(args);
                 return r;
             } else b_putf(&b, "0");

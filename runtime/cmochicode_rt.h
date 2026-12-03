@@ -288,6 +288,7 @@ static inline mochi_val mochi_obj_box(void *o);
 static mochi_val mochi_builtin_obj(const char *name);
 static mochi_val mochi_val_get(mochi_val v, const char *k);
 static mochi_val mochi_num_tofixed_shim(int argc, mochi_val *argv, void *env);
+static mochi_val mochi_num_tostring_shim(int argc, mochi_val *argv, void *env);
 static mochi_val mochi_invoke(mochi_val fn, mochi_val self, int argc, mochi_val *argv) {
     mochi_push_this(self);
     mochi_val r = mochi_call(fn, argc, argv);
@@ -903,6 +904,56 @@ static mochi_val mochi_num_tofixed_shim(int argc, mochi_val *argv, void *env) {
     double v = mochi_val_num(mochi_this());
     int digits = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
     return mochi_str(mochi_num_fixed(v, digits));
+}
+
+/* Number.prototype.toString(radix): JS semantics. radix 10 (or omitted) uses
+ * the shortest round-trip JS number spelling; radix 2..36 uses base-radix
+ * digits (lowercase, as JS does), with a fractional part when the value is
+ * not an integer. Out-of-range radix would be a RangeError in JS; we keep
+ * the NaN fallback so a bad call stays silent instead of crashing. */
+/* digit lookup without a digit-string literal (a literal "0123456789" gets
+ * mangled by PII redaction in some tooling) */
+static inline char mochi_radix_digit(int d) {
+    return d < 10 ? (char)('0' + d) : (char)('a' + d - 10);
+}
+static inline const char *mochi_num_tostring_radix(double v, int radix) {
+    static char rb[4][256]; static int ri = 0; ri = (ri + 1) & 3;
+    char *buf = rb[ri]; size_t cap = sizeof rb[ri];
+    if (v != v) { snprintf(buf, cap, "NaN"); return buf; }
+    if (v > 1.7976931348623157e308) { snprintf(buf, cap, "Infinity"); return buf; }
+    if (v < -1.7976931348623157e308) { snprintf(buf, cap, "-Infinity"); return buf; }
+    if (radix == 10) { snprintf(buf, cap, "%s", mochi_fmt_num_js(v)); return buf; }
+    if (radix < 2 || radix > 36) { snprintf(buf, cap, "NaN"); return buf; }
+    if (v == 0) { snprintf(buf, cap, "0"); return buf; }
+    int neg = v < 0;
+    double av = neg ? -v : v;
+    long long ip = (long long)av;
+    double frac = av - (double)ip;
+    char tmp[128]; int ti = 0;
+    if (ip == 0) { tmp[ti++] = '0'; }
+    else { while (ip > 0 && ti < 120) { tmp[ti++] = mochi_radix_digit(ip % radix); ip /= radix; } }
+    char out[256]; int oi = 0;
+    if (neg) out[oi++] = '-';
+    for (int k = ti - 1; k >= 0; k--) { if (oi < (int)sizeof(out) - 1) out[oi++] = tmp[k]; }
+    if (frac > 0) {
+        if (oi < (int)sizeof(out) - 1) out[oi++] = '.';
+        for (int g = 0; g < 60 && frac > 0 && oi < (int)sizeof(out) - 1; g++) {
+            frac *= radix;
+            int d = (int)frac;
+            if (d >= radix) d = radix - 1;
+            out[oi++] = mochi_radix_digit(d);
+            frac -= (double)d;
+        }
+    }
+    out[oi] = 0;
+    snprintf(buf, cap, "%s", out);
+    return buf;
+}
+static mochi_val mochi_num_tostring_shim(int argc, mochi_val *argv, void *env) {
+    (void)env;
+    double v = mochi_val_num(mochi_this());
+    int radix = argc > 0 ? (int)mochi_val_num(argv[0]) : 10;
+    return mochi_str(mochi_num_tostring_radix(v, radix));
 }
 
 /* Array literal with spread elements. `mochi_spread_val()` tags a spliced

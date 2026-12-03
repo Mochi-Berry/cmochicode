@@ -224,9 +224,17 @@ const char *____cat_8 = mochi_map_strdup(mochi_num_to_str(z));
     (void)(mochi_call((push), 1, (mochi_val[]){mochi_num((double)(1))}));
     (void)(mochi_call((push), 1, (mochi_val[]){mochi_num((double)(2))}));
     (void)(mochi_call((OBJ), 1, (mochi_val[]){mochi_num((double)((int)(arr->len)))}));
+    (void)(mochi_call((OBJ), 4, (mochi_val[]){mochi_str(mochi_num_tostring_radix(255, (int)(16))), mochi_str(mochi_num_tostring_radix(10, (int)(2))), mochi_str(mochi_num_tostring_radix(255, (int)(8))), mochi_str(mochi_toupper(mochi_num_tostring_radix(15, (int)(16))))}));
+ mochi_array *__out10 = mochi_array_new();
+ for (size_t __i9 = 0; __i9 < (mochi_array_lit((mochi_val[]){mochi_num((double)(1)), mochi_num((double)(2))}, 2))->len; __i9++) {
+     int x = (int)mochi_val_num((mochi_array_lit((mochi_val[]){mochi_num((double)(1)), mochi_num((double)(2))}, 2))->items[__i9]);
+     mochi_array *__fm10 = (mochi_array_lit((mochi_val[]){mochi_num((double)(x)), mochi_num((double)((x * 10)))}, 2));
+     for (size_t __fk = 0; __fk < __fm10->len; __fk++) mochi_array_push(__out10, __fm10->items[__fk]);
+ }
+    (void)(mochi_call((OBJ), 1, (mochi_val[]){mochi_str(mochi_array_join(__out10, ","))}));
     (void)(mochi_call((P), 1, (mochi_val[]){mochi_str("DONE")}));
-const char * __arg9 = mochi_array_join(o, "\n");
-    (fprintf(stdout, "%s\n", __arg9));
+const char * __arg11 = mochi_array_join(o, "\n");
+    (fprintf(stdout, "%s\n", __arg11));
     (void)(0);
 return 0;
 }

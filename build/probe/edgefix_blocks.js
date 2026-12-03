@@ -19,5 +19,11 @@ const push = (x) => arr.push(x);
 push(1); push(2);
 OBJ(arr.length);
 
+// Number.prototype.toString(radix): 2..36, default 10, case conversion
+OBJ((255).toString(16), (10).toString(2), (255).toString(8), (15).toString(16).toUpperCase());
+
+// Array.prototype.flatMap splices the callback's array one level
+OBJ([1, 2].flatMap(x => [x, x * 10]).join(","));
+
 P("DONE");
 console.log(o.join("\n"));
