@@ -246,6 +246,8 @@ static void emit_destruct_pattern(Emit *em, CmcNode *pat, EStr src) {
             CmcNode *el = pat->elems[j];
             if (!el) continue;
             if (el->kind == N_IDENT) {
+                if (!cmc_env_lookup(&em->env, el->name))
+                    e_linef(em, "mochi_val %s;", el->name);
                 cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_LOCAL);
                 e_linef(em, "%s = mochi_array_get(%s, %d);", el->name, src.code, j);
             } else if (el->kind == N_DESTRUCT_OBJ || el->kind == N_DESTRUCT_ARR) {
@@ -576,7 +578,9 @@ void emit_while(Emit *em, CmcNode *n) {
     em->indent++;
     int saved_top = em->top_level;
     em->top_level = 0;
+    int saved_sw = em->sw_d; em->sw_d = 0;
     emit_stmt(em, n->stmt);
+    em->sw_d = saved_sw;
     em->top_level = saved_top;
     em->indent--;
     e_line(em, "}");
@@ -675,10 +679,12 @@ void emit_for(Emit *em, CmcNode *n) {
         }
     }
     e_line(em, head.s);
-    free(head.s);
-    em->indent++;
-    emit_stmt(em, n->stmt);
-    if (cellvar && !defer_update) {
+        free(head.s);
+        em->indent++;
+        int saved_sw_f = em->sw_d; em->sw_d = 0;
+        emit_stmt(em, n->stmt);
+        em->sw_d = saved_sw_f;
+        if (cellvar && !defer_update) {
         CmcSym *ls2 = cmc_env_lookup(&em->env, n->init->stmts[0]->lhs->name);
         e_linef(em, "*%s = %s;", cellvar, ls2 ? ls2->cname : n->init->stmts[0]->lhs->name);
     }
@@ -701,6 +707,22 @@ void emit_forof(Emit *em, CmcNode *n) {
     flush_pre(em);
     cmc_env_decl(&em->env, n->left->name, CT_MOCHI_VAL, SYM_LOCAL);
     const char *idx = tmp_name(em, "i");
+    /* a `break` inside this loop breaks the LOOP, not an enclosing switch,
+     * and the loop counts towards the labelled-continue depth check */
+    int saved_sw = em->sw_d; em->sw_d = 0;
+    em->loop_d++;
+    if (arr.type == CT_STR) {
+        /* `for (const ch of "abc")`: a string iterates its characters */
+        e_linef(em, "for (size_t %s = 0; %s < strlen(%s); %s++) {", idx, idx, arr.code, idx);
+        em->indent++;
+        e_linef(em, "char %s_c[2]; %s_c[0] = (%s)[%s]; %s_c[1] = 0;", idx, idx, arr.code, idx, idx);
+        e_linef(em, "mochi_val %s = mochi_str(mochi_map_strdup(%s_c));", n->left->name, idx);
+        emit_stmt(em, n->stmt);
+        em->indent--;
+        e_line(em, "}");
+        em->sw_d = saved_sw; em->loop_d--;
+        return;
+    }
     if (arr.type == CT_MOCHI_VAL) {
         e_linef(em, "for (size_t %s = 0; %s < mochi_val_length(%s); %s++) {", idx, idx, arr.code, idx);
         em->indent++;
@@ -713,6 +735,7 @@ void emit_forof(Emit *em, CmcNode *n) {
     emit_stmt(em, n->stmt);
     em->indent--;
     e_line(em, "}");
+    em->sw_d = saved_sw; em->loop_d--;
 }
 
 void emit_forin(Emit *em, CmcNode *n) {
@@ -734,19 +757,32 @@ void emit_forin(Emit *em, CmcNode *n) {
     e_line(em, "}");
 }
 
+/* A JS `switch` falls through into the next case, C's `switch/case` does the
+ * same but only for an integer discriminant and only with the "no statement
+ * between label and case" restriction the emitter cannot guarantee. The chain
+ * of `} else if` this emitted before silently DROPPED fall-through
+ * (`case 1: a(); case 2: b();` ran only `a()`), so cases are emitted as a goto
+ * chain instead: the dispatch jumps to the first matching case label, and the
+ * bodies follow each other in source order so C's own fall-through is exactly
+ * JS's. `break` inside a case jumps to the switch end label. */
 void emit_switch(Emit *em, CmcNode *n) {
     EStr disc = emit_expr(em, n->test);
-    int first = 1;
-    char *pending = NULL;
-    for (int i = 0; i < n->ncases; i++) {
+    flush_pre(em);
+    int ncases = n->ncases;
+    char **conds = (char **)calloc((size_t)(ncases ? ncases : 1), sizeof(char *));
+    int *cbody = (int *)calloc((size_t)(ncases ? ncases : 1), sizeof(int));
+    int def = -1;
+    for (int i = 0; i < ncases; i++) {
         CmcNode *c = n->cases[i];
         CmcNode *t = n->case_tests[i];
-        int hasbody = 0;
+        int hb = 0;
         if (c) for (int j = 0; j < c->nstmts; j++)
-            if (c->stmts[j]->kind != N_BREAK) { hasbody = 1; break; }
+            if (c->stmts[j]->kind != N_BREAK) { hb = 1; break; }
+        cbody[i] = hb;
         Buf cond; b_init(&cond);
         if (t) {
             EStr ce = emit_expr(em, t);
+            flush_pre(em);
             if (disc.type == CT_MOCHI_VAL || ce.type == CT_MOCHI_VAL) {
                 Buf dl, cl; b_init(&dl); b_init(&cl);
                 co_box(&dl, disc); co_box(&cl, ce);
@@ -758,34 +794,39 @@ void emit_switch(Emit *em, CmcNode *n) {
             } else {
                 b_putf(&cond, "(%s == %s)", disc.code, ce.code);
             }
-        } else b_put(&cond, "1");
-        if (!hasbody) {
-            if (pending) {
-                Buf merged; b_init(&merged);
-                b_putf(&merged, "(%s || %s)", pending, cond.s);
-                free(pending); pending = merged.s;
-            } else pending = cond.s;
-            continue;
-        }
-        Buf full; b_init(&full);
-        if (pending) { b_putf(&full, "(%s || %s)", pending, cond.s); free(pending); pending = NULL; }
-        else b_put(&full, cond.s);
-        e_linef(em, "%sif (%s) {", first ? "" : "} else ", full.s);
-        free(full.s); free(cond.s);
-        first = 0;
-        em->indent++;
-        for (int j = 0; j < c->nstmts; j++) {
-            if (c->stmts[j]->kind == N_BREAK) continue;
-            emit_stmt(em, c->stmts[j]);
-        }
-        em->indent--;
+        } else { b_put(&cond, "1"); def = i; }
+        conds[i] = cond.s;
     }
-    if (pending) {
-        e_linef(em, "%sif (%s) {", first ? "" : "} else ", pending);
-        free(pending);
-        first = 0;
-    }
-    if (!first) e_line(em, "}");
+    int sw = em->sw_n++;
+        if (em->sw_d < 32) em->sw_no[em->sw_d++] = sw;
+        e_line(em, "{");
+    em->indent++;
+    for (int i = 0; i < ncases; i++)
+        if (n->case_tests[i]) e_linef(em, "if (%s) goto __cmc_sw_%d_c%d;", conds[i], sw, i);
+    if (def >= 0 && cbody[def]) e_linef(em, "goto __cmc_sw_%d_c%d;", sw, def);
+    else e_linef(em, "goto __cmc_sw_%d_end;", sw);
+    for (int i = 0; i < ncases; i++) {
+            CmcNode *c = n->cases[i];
+            /* The goto chain above targets EVERY case label, including an empty
+             * fall-through body (`case 2: case 3:`) — a C label must be defined
+             * for each goto target, so emit a bare no-op label that falls into the
+             * next case. */
+            if (!c || c->nstmts == 0) {
+                e_linef(em, "__cmc_sw_%d_c%d: ;", sw, i);
+                continue;
+            }
+            e_linef(em, "__cmc_sw_%d_c%d: {", sw, i);
+            em->indent++;
+            emit_stmt(em, c);          /* the case block: C fall-through == JS */
+            em->indent--;
+            e_line(em, "}");
+        }
+    e_linef(em, "__cmc_sw_%d_end: ;", sw);
+    em->indent--;
+    e_line(em, "}");
+    em->sw_d--;
+    for (int i = 0; i < ncases; i++) free(conds[i]);
+    free(conds); free(cbody);
 }
 
 static void declare_import_binding(Emit *em, const char *local, const char *exported,
@@ -886,10 +927,12 @@ void emit_stmt(Emit *em, CmcNode *n) {
         case N_IF: emit_if(em, n); break;
         case N_WHILE: emit_while(em, n); break;
         case N_DOWHILE: {
-            e_line(em, "do {");
-            em->indent++;
-            emit_stmt(em, n->stmt);
-            em->indent--;
+                    e_line(em, "do {");
+                    em->indent++;
+                    int saved_sw_dw = em->sw_d; em->sw_d = 0;
+                    emit_stmt(em, n->stmt);
+                    em->sw_d = saved_sw_dw;
+                    em->indent--;
             EStr c = emit_expr(em, n->test);
             Buf cond; b_init(&cond);
             co_bool(em, &cond, c);
@@ -927,8 +970,69 @@ void emit_stmt(Emit *em, CmcNode *n) {
             };
             break;
         }
-        case N_BREAK: e_line(em, "break;"); break;
-        case N_CONTINUE: e_line(em, "continue;"); break;
+        case N_LABELED: {
+                    /* `lbl: stmt` — JS labels only matter for break/continue.
+                     * When the labelled statement is a loop, `break lbl` exits it and
+                     * `continue lbl` continues it; otherwise the label is inert. */
+                    CmcNode *st = n->stmt;
+                    int is_loop = st && (st->kind == N_FOR || st->kind == N_WHILE ||
+                                         st->kind == N_DOWHILE || st->kind == N_FOROF ||
+                                         st->kind == N_FORIN);
+                    int pushed = 0;
+                    if (is_loop && em->lbl_d < 16) {
+                        em->lbl_js[em->lbl_d] = n->name;
+                        snprintf(em->lbl_end[em->lbl_d], 48, "__cmc_lbl_end_%d", em->sw_n++);
+                        em->lbl_loopd[em->lbl_d] = em->loop_d;
+                        em->lbl_d++;
+                        pushed = 1;
+                    }
+                    emit_stmt(em, st);
+                    if (pushed) {
+                        em->lbl_d--;
+                        e_linef(em, "%s: ;", em->lbl_end[em->lbl_d]);
+                    }
+                    break;
+                }
+                case N_BREAK: {
+                    int hit = -1;
+                    if (n->name) {
+                        for (int i = em->lbl_d - 1; i >= 0; i--)
+                            if (em->lbl_js[i] && strcmp(em->lbl_js[i], n->name) == 0) { hit = i; break; }
+                    }
+                    if (hit >= 0) {
+                        /* leaves the labelled statement wherever it is in the nesting */
+                        e_linef(em, "goto %s;", em->lbl_end[hit]);
+                    } else if (n->name) {
+                        fprintf(stderr, "cmochi: error: '%s' is not an enclosing loop label "
+                                        "(break %s is not supported here)\n", n->name, n->name);
+                        e_line(em, "break;");
+                    } else if (em->sw_d > 0) {
+                        /* inside a switch: break exits the switch, not an outer loop */
+                        e_linef(em, "goto __cmc_sw_%d_end;", em->sw_no[em->sw_d - 1]);
+                    } else {
+                        e_line(em, "break;");
+                    }
+                    break;
+                }
+                case N_CONTINUE: {
+                    int hit = -1;
+                    if (n->name) {
+                        for (int i = em->lbl_d - 1; i >= 0; i--)
+                            if (em->lbl_js[i] && strcmp(em->lbl_js[i], n->name) == 0) { hit = i; break; }
+                    }
+                    /* `continue lbl` is only expressible when the labelled loop is the
+                     * innermost one: C cannot jump to an outer loop's update clause. */
+                    if (hit >= 0 && em->loop_d - em->lbl_loopd[hit] == 1) {
+                        e_line(em, "continue;");
+                    } else if (hit >= 0) {
+                        fprintf(stderr, "cmochi: error: 'continue %s' targets a non-innermost "
+                                        "loop, which C has no jump for\n", n->name);
+                        e_line(em, "continue;");
+                    } else {
+                        e_line(em, "continue;");
+                    }
+                    break;
+                }
         case N_BLOCK: emit_block(em, n); break;
         case N_SWITCH: emit_switch(em, n); break;
         case N_THROW: {

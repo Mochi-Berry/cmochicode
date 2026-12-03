@@ -119,6 +119,7 @@ typedef enum {
     N_FORIN,
     N_DESTRUCT_OBJ, N_DESTRUCT_ARR, N_THIS, N_CLASS, N_YIELD,
     N_IMPORT, N_EXPORT,
+    N_LABELED,
 } CmcNodeKind;
 
 typedef struct CmcNode CmcNode;
@@ -173,6 +174,9 @@ struct CmcNode {
     CmcNode   **cases;
     CmcNode   **case_tests;
     int         ncases;
+    int         is_tagged;     /* N_CALL: callee is a tagged template */
+    CmcNode   **raw_quasis;   /* tagged-template raw (undecoded) segments */
+    int         nraw_quasis;
     /* destructuring */
     CmcNode   **dpat_keys;   /* property keys (ident) */
     CmcNode   **dpat_vals;   /* binding identifiers */

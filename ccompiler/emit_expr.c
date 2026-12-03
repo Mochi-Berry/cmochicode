@@ -632,16 +632,19 @@ EStr emit_bin(Emit *em, CmcNode *n) {
                 return estr(b.s, CT_STR, 1, 1, NULL);
             }
             Buf ln, rn; b_init(&ln); b_init(&rn);
-            co_num(em, &ln, l); co_num(em, &rn, r);
-            /* a mochi_val operand is unboxed to a double at runtime, so the
-             * result is a double too (printing it with %d reads the varargs
-             * as an int -> garbage) */
-            if (l.type == CT_MOCHI_VAL || r.type == CT_MOCHI_VAL) {
-                b_putf(&b, "(%s + %s)", ln.s, rn.s);
-                free(ln.s); free(rn.s);
-                return estr(b.s, CT_DOUBLE, 0, 0, NULL);
-            }
-            b_putf(&b, "(%s + %s)", ln.s, rn.s);
+                        co_num(em, &ln, l); co_num(em, &rn, r);
+                        /* A tagged (mochi_val) operand could be a string at runtime, so `+`
+                         * must keep JS semantics: if either side is a string the result is
+                         * a CONCATENATION ("1"+"two" = "1two"), else numeric. The result is
+                         * itself tagged (a boxed number or string). */
+                        if (l.type == CT_MOCHI_VAL || r.type == CT_MOCHI_VAL) {
+                            Buf lb, rb; b_init(&lb); b_init(&rb);
+                            co_box(&lb, l); co_box(&rb, r);
+                            b_putf(&b, "mochi_dyn_add(%s, %s)", lb.s, rb.s);
+                            free(lb.s); free(rb.s); free(ln.s); free(rn.s);
+                            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+                        }
+                        b_putf(&b, "(%s + %s)", ln.s, rn.s);
             free(ln.s); free(rn.s);
             int nullish = (l.type == CT_NULL || l.type == CT_UNDEF ||
                            r.type == CT_NULL || r.type == CT_UNDEF);
@@ -1235,13 +1238,26 @@ EStr emit_cond(Emit *em, CmcNode *n) {
 }
 
 EStr emit_array(Emit *em, CmcNode *n) {
+    int nspread = 0;
+    for (int i = 0; i < n->nelems; i++) if (n->elems[i]->is_spread) nspread++;
     Buf b; b_init(&b);
-    b_put(&b, "mochi_array_lit(");
+    /* A spread element cannot live in the static C initialiser: it has to be
+     * spliced at runtime, so `[...a, ...b, c]` builds the array dynamically. */
+    if (nspread) b_put(&b, "mochi_array_lit_spread(");
+    else b_put(&b, "mochi_array_lit(");
     if (n->nelems == 0) b_put(&b, "(mochi_val *)0, 0");
     else {
         b_put(&b, "(mochi_val[]){");
         for (int i = 0; i < n->nelems; i++) {
             if (i) b_put(&b, ", ");
+            if (n->elems[i]->is_spread) {
+                /* `...src`: tagged as a spread value, expanded by the helper */
+                EStr e = emit_expr(em, n->elems[i]);
+                Buf v; b_init(&v); co_box(&v, e);
+                b_putf(&b, "mochi_spread_val(%s)", v.s);
+                if (e.code != v.s) free(v.s);
+                continue;
+            }
             EStr e = emit_expr(em, n->elems[i]);
             Buf v; b_init(&v); co_box(&v, e);
             b_put(&b, v.s); free(v.s);
@@ -2027,18 +2043,34 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
     int result_is_mochi = 0;
 
     CmcType at = CT_DOUBLE;
-    Buf initv; b_init(&initv); b_put(&initv, "0");
-    if (strcmp(prop, "reduce") == 0 && n->nargs > 1) {
-        at = cmc_type_of(em->ctx, &em->env, n->args[1]);
-        if (at == CT_UNKNOWN || at == CT_VOID || at == CT_NULL || at == CT_UNDEF) at = CT_MOCHI_VAL;
-        EStr ie = emit_expr(em, n->args[1]);
-        Buf nb; b_init(&nb);
-        if (at == CT_ARR) b_putf(&nb, "mochi_arr_box((%s))", ie.code);
-        else if (at == CT_STR) b_putf(&nb, "mochi_str(%s)", ie.code);
-        else if (at == CT_OBJ) b_putf(&nb, "mochi_obj_box((%s))", ie.code);
-        else b_put(&nb, ie.code);
-        free(initv.s); initv = nb;
-    }
+        Buf initv; b_init(&initv); b_put(&initv, "0");
+        int reduce_no_init = (strcmp(prop, "reduce") == 0 && n->nargs == 1);
+        if (strcmp(prop, "reduce") == 0 && n->nargs > 1) {
+            at = cmc_type_of(em->ctx, &em->env, n->args[1]);
+            if (at == CT_UNKNOWN || at == CT_VOID || at == CT_NULL || at == CT_UNDEF) at = CT_MOCHI_VAL;
+            EStr ie = emit_expr(em, n->args[1]);
+            Buf nb; b_init(&nb);
+            if (at == CT_ARR) b_putf(&nb, "mochi_arr_box((%s))", ie.code);
+            else if (at == CT_STR) b_putf(&nb, "mochi_str(%s)", ie.code);
+            else if (at == CT_OBJ) b_putf(&nb, "mochi_obj_box((%s))", ie.code);
+            else b_put(&nb, ie.code);
+            free(initv.s); initv = nb;
+        } else if (reduce_no_init) {
+            /* JS reduce without a seed uses element[0] AS the accumulator and
+             * iterates from index 1 — the accumulator type is the ELEMENT type,
+             * so a mixed array keeps tagged values (`a + b` can then concat
+             * 1 + "two" = "1two" instead of silently summing only the numbers). */
+            at = et;
+            Buf nb; b_init(&nb);
+            if (at == CT_STR || at == CT_MOCHI_VAL) {
+                at = CT_MOCHI_VAL;
+                b_putf(&nb, "(%s)->items[0]", o.code);
+            } else {
+                at = CT_DOUBLE;
+                b_putf(&nb, "mochi_val_num((%s)->items[0])", o.code);
+            }
+            free(initv.s); initv = nb;
+        }
     int acc_is_val = (at == CT_ARR || at == CT_OBJ || at == CT_STR || at == CT_MOCHI_VAL);
 
     cmc_env_push(&em->env, em->ctx->arena);
@@ -2072,9 +2104,22 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
         b_put(&out_loop, bodys.s);
         b_putf(&out_loop, "%s}\n", ind);
         free(bodys.s);
-    } else if (strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 || strcmp(prop, "find") == 0) {
-        char res[32]; snprintf(res, sizeof res, "__r%d", em->tmp); em->tmp++;
-        b_putf(&out_loop, "%sdouble %s = %s;\n", ind, res, (strcmp(prop, "every") == 0) ? "1" : "0");
+    } else if (strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 || strcmp(prop, "find") == 0 || strcmp(prop, "findIndex") == 0) {
+            char res[32]; snprintf(res, sizeof res, "__r%d", em->tmp); em->tmp++;
+                /* find returns an ELEMENT (or undefined), not a bool: bind the
+                 * accumulator to the element type. A mixed array yields a mochi_val
+                 * (undefined sentinel), a string array a const char* (NULL). */
+                if (strcmp(prop, "find") == 0 && (et == CT_MOCHI_VAL || et == CT_STR)) {
+                    if (et == CT_STR)
+                        b_putf(&out_loop, "%sconst char *%s = NULL;\n", ind, res);
+                    else
+                        b_putf(&out_loop, "%smochi_val %s = mochi_undef();\n", ind, res);
+                } else {
+                                    const char *res_init =
+                                        (strcmp(prop, "every") == 0) ? "1" :
+                                        (strcmp(prop, "findIndex") == 0) ? "-1" : "0";  /* not-found sentinels */
+                                    b_putf(&out_loop, "%sdouble %s = %s;\n", ind, res, res_init);
+                                }
         b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
         b_putf(&out_loop, elem_init.s, ind, pname, o.code, li);
         b_put(&out_loop, idxdecl.s);
@@ -2095,14 +2140,18 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
                 b_putf(&bodyc, "%s    if (%s) { %s = 1; break; }\n", ind, bodyexpr, res);
             else if (strcmp(prop, "every") == 0)
                 b_putf(&bodyc, "%s    if (!(%s)) { %s = 0; break; }\n", ind, bodyexpr, res);
-            else
-                b_putf(&bodyc, "%s    if (%s) { %s = %s; break; }\n", ind, bodyexpr, res, pname);
+            else if (strcmp(prop, "find") == 0)
+                            b_putf(&bodyc, "%s    if (%s) { %s = %s; break; }\n", ind, bodyexpr, res, pname);
+                        else  /* findIndex returns the position, not the element */
+                            b_putf(&bodyc, "%s    if (%s) { %s = (double)%s; break; }\n", ind, bodyexpr, res, li);
         }
         b_put(&out_loop, bodyc.s);
         b_putf(&out_loop, "%s}\n", ind);
         free(bodyc.s);
         result_name = cmc_arena_strndup(em->ctx->arena, res, strlen(res));
-        if (strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0) result_is_bool = 1;
+                if (strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0) result_is_bool = 1;
+                else if (strcmp(prop, "find") == 0 && (et == CT_MOCHI_VAL || et == CT_STR))
+                    result_is_mochi = 1;   /* the found element is a tagged value */
     } else {
         char outv[32]; snprintf(outv, sizeof outv, "__out%d", em->tmp);
         char acc[32];  snprintf(acc,  sizeof acc,  "__acc%d", em->tmp);
@@ -2116,11 +2165,14 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
                 b_putf(&out_loop, "%smochi_val %s = %s;\n", ind, acc, initv.s);
             else
                 b_putf(&out_loop, "%s%s %s = %s;\n", ind, cmc_type_name(at), acc, initv.s);
-            b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
-            if (acc_is_val)
-                b_putf(&out_loop, "%s    mochi_val %s = %s;\n", ind, pname, acc);
-            else
-                b_putf(&out_loop, "%s    %s %s = %s;\n", ind, cmc_type_name(at), pname, acc);
+            /* a no-seed reduce seeded from element[0] must iterate from index 1 */
+            const char *loop_start = reduce_no_init ? "1" : "0";
+                        b_putf(&out_loop, "%sfor (size_t %s = %s; %s < (%s)->len; %s++) {\n",
+                               ind, li, loop_start, li, o.code, li);
+                        if (acc_is_val)
+                            b_putf(&out_loop, "%s    mochi_val %s = %s;\n", ind, pname, acc);
+                        else
+                            b_putf(&out_loop, "%s    %s %s = %s;\n", ind, cmc_type_name(at), pname, acc);
             b_putf(&out_loop, elem_init.s, ind, pname2, o.code, li);
         b_put(&out_loop, idxdecl.s);
         }
@@ -2194,16 +2246,17 @@ const char *build_rest_array(Emit *em, EStr *args, int ri, int nargs) {
     e_preline(em, l.s);
     free(l.s);
     for (int i = ri; i < nargs; i++) {
-        Buf pl; b_init(&pl);
-        if (args[i].type == CT_STR)
-            b_putf(&pl, "mochi_array_push(%s, mochi_str(%s));", name, args[i].code);
-        else
-            b_putf(&pl, "mochi_array_push(%s, mochi_num(%s));", name, args[i].code);
-        e_preline(em, pl.s);
-        free(pl.s);
+            Buf vb; b_init(&vb);
+            co_box(&vb, args[i]);        /* a rest param may hold ANY value:
+                 mochi_val / array / object / bool, not just number or string */
+            Buf pl; b_init(&pl);
+            b_putf(&pl, "mochi_array_push(%s, %s);", name, vb.s);
+            e_preline(em, pl.s);
+            free(pl.s);
+            free(vb.s);
+        }
+        return name;
     }
-    return name;
-}
 
 /* ---- call spread: dynamic-arity argument materialization ----
  * A call with a `...expr` arg has a runtime-dependent arity, which cannot be
@@ -2226,14 +2279,19 @@ const char *build_call_arg_array(Emit *em, CmcNode *n, EStr *args) {
     for (int i = 0; i < n->nargs; i++) {
         Buf pl; b_init(&pl);
         if (n->args[i]->is_spread)
-            /* expand the runtime array's elements (mochi_val boxed) */
-            b_putf(&pl, "for (int __s%d = 0; __s%d < (%s)->len; __s%d++) mochi_array_push(%s, (%s)->items[__s%d]);",
-                   i, i, args[i].code, i, name, args[i].code, i);
-        else if (args[i].type == CT_STR)
-            b_putf(&pl, "mochi_array_push(%s, mochi_str(%s));", name, args[i].code);
-        else
-            b_putf(&pl, "mochi_array_push(%s, mochi_num(%s));", name, args[i].code);
-        e_preline(em, pl.s);
+                    /* expand the runtime array's elements (mochi_val boxed) */
+                    b_putf(&pl, "for (int __s%d = 0; __s%d < (%s)->len; __s%d++) mochi_array_push(%s, (%s)->items[__s%d]);",
+                           i, i, args[i].code, i, name, args[i].code, i);
+                else {
+                    /* a spread argument list may carry ANY value (mochi_val from an
+                     * array read / dk-shape key, object, array, bool) — box it, never
+                     * mochi_num() a non-number (a compile error) */
+                    Buf vb; b_init(&vb);
+                    co_box(&vb, args[i]);
+                    b_putf(&pl, "mochi_array_push(%s, %s);", name, vb.s);
+                    free(vb.s);
+                }
+                e_preline(em, pl.s);
         free(pl.s);
     }
     return name;
@@ -2905,6 +2963,12 @@ EStr emit_call(Emit *em, CmcNode *n) {
             else if (strcmp(prop, "ceil") == 0) { Buf a0; b_init(&a0); co_num(em, &a0, args[0]); b_putf(&b, "ceil(%s)", a0.s); free(a0.s); }
             else if (strcmp(prop, "round") == 0) { Buf a0; b_init(&a0); co_num(em, &a0, args[0]); b_putf(&b, "round(%s)", a0.s); free(a0.s); }
             else if (strcmp(prop, "sqrt") == 0) { Buf a0; b_init(&a0); co_num(em, &a0, args[0]); b_putf(&b, "sqrt(%s)", a0.s); free(a0.s); }
+            else if (strcmp(prop, "hypot") == 0 && n->nargs == 2) {
+                Buf a0, a1; b_init(&a0); b_init(&a1);
+                co_num(em, &a0, args[0]); co_num(em, &a1, args[1]);
+                b_putf(&b, "sqrt((%s) * (%s) + (%s) * (%s))", a0.s, a0.s, a1.s, a1.s);
+                free(a0.s); free(a1.s);
+            }
             else if (strcmp(prop, "pow") == 0) { Buf a0, a1; b_init(&a0); b_init(&a1); co_num(em, &a0, args[0]); co_num(em, &a1, args[1]); b_putf(&b, "pow(%s, %s)", a0.s, a1.s); free(a0.s); free(a1.s); }
             else if ((strcmp(prop, "min") == 0 || strcmp(prop, "max") == 0) && n->nargs > 0) {
                 const char *fn = strcmp(prop, "max") == 0 ? "fmax" : "fmin";
@@ -2993,8 +3057,8 @@ EStr emit_call(Emit *em, CmcNode *n) {
             (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
              strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
              strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
-             strcmp(prop, "find") == 0)) {
-            return emit_arr_higher(em, n, prop, o);
+                          strcmp(prop, "find") == 0 || strcmp(prop, "findIndex") == 0)) {
+                         return emit_arr_higher(em, n, prop, o);
                     }
                     /* object shorthand method call: inline the lifted static fn */
                     if (o.struct_name) {

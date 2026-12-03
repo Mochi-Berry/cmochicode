@@ -110,6 +110,10 @@ void co_num(Emit *em, Buf *b, EStr e) {
     else if (cmc_is_numeric(e.type)) b_put(b, e.code);
     else if (e.type == CT_UNDEF) b_put(b, "NAN");   /* Number(undefined) = NaN */
     else if (e.type == CT_NULL) b_put(b, "0");      /* Number(null) = 0 */
+    /* an array/object is a POINTER: `(double)(ptr)` is garbage, so box it and
+     * apply JS ToNumber (Number([]) = 0, Number([3]) = 3, Number({}) = NaN) */
+    else if (e.type == CT_ARR) b_putf(b, "mochi_to_number(mochi_arr_box(%s))", e.code);
+    else if (e.type == CT_OBJ) b_putf(b, "mochi_to_number(mochi_obj_box(%s))", e.code);
     else b_putf(b, "(double)(%s)", e.code);
 }
 
@@ -126,6 +130,10 @@ void co_str(Emit *em, Buf *b, EStr e) {
     else if (e.type == CT_BOOL) b_putf(b, "(%s ? \"true\" : \"false\")", e.code);
     else if (e.type == CT_UNDEF) b_put(b, "\"undefined\"");   /* String(undefined) */
     else if (e.type == CT_NULL) b_put(b, "\"null\"");       /* String(null) */
+    /* an array/object is a POINTER, not a C string: stringifying it must go
+     * through the runtime (array -> "1,2", object -> "[object Object]") */
+    else if (e.type == CT_ARR) b_putf(b, "mochi_val_str(mochi_arr_box(%s))", e.code);
+    else if (e.type == CT_OBJ) b_putf(b, "mochi_val_str(mochi_obj_box(%s))", e.code);
     else b_put(b, e.code);
 }
 
@@ -294,10 +302,44 @@ void emit_console(Emit *em, CmcNode **args, int nargs, int to_stderr) {
         return;
     }
     if (nargs == 0) {
-        e_line(em, to_stderr ? "(fputs(\"\\n\", stderr));" : "(puts(\"\"));");
-        return;
-    }
-    Buf fmt; b_init(&fmt);
+            e_line(em, to_stderr ? "(fputs(\"\\n\", stderr));" : "(puts(\"\"));");
+            return;
+        }
+        /* A spread (`console.log(...a)`) expands its elements into the log's
+         * arguments. Emitting the array as one value printed "[ ... ]" instead.
+         * Materialize the whole argument list into a runtime array and space-join
+         * it the way node does. */
+        int has_spread = 0;
+        for (int i = 0; i < nargs; i++) if (args[i] && args[i]->is_spread) { has_spread = 1; break; }
+        if (has_spread) {
+            const char *nm = tmp_name(em, "logargs");
+            e_linef(em, "mochi_array *%s = mochi_array_new();", nm);
+            for (int i = 0; i < nargs; i++) {
+                EStr e = emit_expr(em, args[i]);
+                Buf pl; b_init(&pl);
+                if (args[i]->is_spread && (e.type == CT_ARR || e.type == CT_MOCHI_VAL)) {
+                    int idx = em->tmp++;
+                    if (e.type == CT_ARR)
+                        b_putf(&pl, "for (size_t __e%d = 0; __e%d < ((%s)->len); __e%d++) mochi_array_push(%s, (%s)->items[__e%d]);",
+                               idx, idx, e.code, idx, nm, e.code, idx);
+                    else
+                        b_putf(&pl, "for (size_t __e%d = 0; __e%d < (mochi_arr_or_empty(%s))->len; __e%d++) mochi_array_push(%s, (mochi_arr_or_empty(%s))->items[__e%d]);",
+                               idx, idx, e.code, idx, nm, e.code, idx);
+                } else {
+                    Buf vb; b_init(&vb);
+                    co_box(&vb, e);
+                    b_putf(&pl, "mochi_array_push(%s, %s);", nm, vb.s);
+                    free(vb.s);
+                }
+                e_preline(em, pl.s);
+                free(pl.s);
+            }
+            flush_pre(em);
+            if (to_stderr) e_linef(em, "(fputs(mochi_array_log(%s), stderr)); (fputc('\\n', stderr));", nm);
+            else e_linef(em, "(fprintf(stdout, \"%%s\\n\", mochi_array_log(%s)));", nm);
+            return;
+        }
+        Buf fmt; b_init(&fmt);
     Buf fargs; b_init(&fargs);
     for (int i = 0; i < nargs; i++) {
         /* console.log joins arguments with a single space (like node) */

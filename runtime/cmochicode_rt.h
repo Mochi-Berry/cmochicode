@@ -516,6 +516,22 @@ static inline double mochi_val_num(mochi_val v)  {
     if (v.t == 6) return NAN;      /* undefined in arithmetic is NaN (JS); null stays 0 */
     return v.t==1 ? atof(v.s) : v.n;
 }
+/* JS ToNumber for a tagged value. Number({}) is NaN and Number([]) is 0, but
+ * Number([n]) is n and Number([a,b]) is NaN (the array is stringified to
+ * "a,b" first, which no longer parses as a number) — mochi_val_num returns the
+ * union's raw .n (=0) for a boxed pointer, so unary + / numeric coercion of an
+ * array or object needs this instead. */
+static inline double mochi_to_number(mochi_val v) {
+    if (v.t == 4) {                          /* array */
+        if (!v.p) return 0;
+        mochi_array *a = (mochi_array *)v.p;
+        if (a->len == 0) return 0;           /* "" -> 0 */
+        if (a->len == 1) return mochi_to_number(a->items[0]);
+        return NAN;                          /* "a,b" parses as NaN in JS */
+    }
+    if (v.t == 5) return NAN;                /* Number({}) === NaN */
+    return mochi_val_num(v);
+}
 /* JS-style value repr: strings get quotes, numbers/bools/null as-is —
  * matches how node prints an object value. */
 /* JSON rendering of a dynamic value: strings are quoted and escaped,
@@ -752,6 +768,34 @@ static mochi_array *mochi_arr_or_empty(mochi_val v) {
     if (!empty) empty = mochi_array_new();
     return empty;
 }
+/* num.toString(10) / (0.1+0.2).toFixed(2): a fixed set of digit positions.
+ * Returns a fresh (strdup'd) string so several calls in one expression do not
+ * clobber each other through a shared buffer. */
+static inline const char *mochi_num_fixed(double v, int digits) {
+    char *buf = (char *)malloc(32);
+    if (!buf) return "";
+    if (digits < 0) digits = 0;
+    if (digits > 20) digits = 20;
+    snprintf(buf, 32, "%.*f", digits, v);
+    return buf;
+}
+
+/* Array literal with spread elements. `mochi_spread_val()` tags a spliced
+ * operand with t == 7; here those tags are replaced by the spliced items, so
+ * `[...a, ...b, c]` behaves exactly like the JS concatenation. */
+static inline mochi_array *mochi_array_lit_spread(mochi_val *items, size_t n) {
+    mochi_array *a = mochi_array_new();
+    for (size_t i = 0; i < n; i++) {
+        if (items[i].t == 7) {
+            mochi_array *src = (mochi_array *)items[i].p;
+            if (src) for (size_t j = 0; j < src->len; j++) mochi_array_push(a, src->items[j]);
+            continue;
+        }
+        mochi_array_push(a, items[i]);
+    }
+    return a;
+}
+
 static inline void mochi_array_push(mochi_array *a, mochi_val v) {
     if (a->len == a->cap) {
         int nc = a->cap * 2;
@@ -822,6 +866,32 @@ static mochi_val mochi_new_fn_instance(mochi_val fn, int argc, mochi_val *argv) 
     mochi_pop_this();
     return o;
 }
+/* ---- spread support for array literals: `[...a, ...b, c]` ----
+ * A spread element is tagged (`.t == 7`) and carries an already-built
+ * mochi_array of the elements it contributes. Iterating a real array puts its
+ * items in; iterating a string puts its one-character strings in; anything else
+ * contributes the value itself (JS would throw for a non-iterable). */
+static inline mochi_val mochi_spread_val(mochi_val v) {
+    mochi_val x; x.t = 7; x.n = 0; x.s = 0; x.p = NULL;
+    if (v.t == 4) { x.p = v.p; return x; }          /* array: splice its items */
+    if (v.t == 1) {                                /* string: one char each */
+        mochi_array *a = mochi_array_new();
+        const char *s = v.s ? v.s : "";
+        for (size_t i = 0; s[i]; i++) {
+            char ch[2]; ch[0] = s[i]; ch[1] = 0;
+            mochi_array_push(a, mochi_str(mochi_map_strdup(ch)));
+        }
+        x.p = a;
+        return x;
+    }
+    {                                              /* not iterable: single item */
+        mochi_array *a = mochi_array_new();
+        mochi_array_push(a, v);
+        x.p = a;
+    }
+    return x;
+}
+
 static inline mochi_array *mochi_array_lit(mochi_val *v, int n) {
     mochi_array *a = mochi_array_new();
     for (int i = 0; i < n; i++) mochi_array_push(a, v[i]);
@@ -982,18 +1052,41 @@ static inline int mochi_array_index_of_val(mochi_array *a, mochi_val v) {
 static inline int mochi_array_includes_val(mochi_array *a, mochi_val v) {
     return mochi_array_index_of_val(a, v) >= 0;
 }
+/* console.log(...arr): node joins the spread elements with a single space and
+ * prints each the same way console.log(x) would (an array element is shown
+ * inspected, everything else via its string form). A raw array printed whole
+ * shows as "[ ... ]" instead, which is NOT what `...arr` means. */
+static inline const char *mochi_array_inspect(mochi_array *a);
+static const char *mochi_array_log(mochi_array *a) {
+    static char buf[8192];
+    int off = 0;
+    if (!a) { buf[0] = 0; return buf; }
+    for (size_t i = 0; i < a->len && off < (int)sizeof(buf) - 1; i++) {
+        mochi_val v = a->items[i];
+        if (i) off += snprintf(buf + off, sizeof(buf) - off, " ");
+        if (v.t == 4)
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", mochi_array_inspect((mochi_array *)v.p));
+        else
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", mochi_val_str(v));
+    }
+    buf[off < (int)sizeof(buf) - 1 ? off : (int)sizeof(buf) - 1] = 0;
+    return buf;
+}
 static inline int mochi_array_includes(mochi_array *a, double v) {
     return mochi_array_index_of(a, v) >= 0;
 }
 static inline const char *mochi_array_join(mochi_array *a, const char *sep) {
     size_t need = 1, sl = strlen(sep);
-    for (int i = 0; i < a->len; i++) need += (a->items[i].t == 1 ? strlen(a->items[i].s) : 32) + sl;
+    for (int i = 0; i < a->len; i++) need += (a->items[i].t == 1 ? strlen(a->items[i].s) : 256) + sl;
     char *out = (char *)CMC_ALLOC(need); out[0] = 0; size_t o = 0;
     for (int i = 0; i < a->len; i++) {
         if (i) { memcpy(out + o, sep, sl); o += sl; }
-        if (a->items[i].t == 1) { size_t l = strlen(a->items[i].s); memcpy(out + o, a->items[i].s, l); o += l; }
-        else { const char *ns = mochi_fmt_num_js(a->items[i].n);
-               o += (size_t)snprintf(out + o, need - o, "%s", ns); }
+        mochi_val iv = a->items[i];
+        /* Array.prototype.join renders null/undefined as the EMPTY string,
+         * a nested array flattened, and everything else like String(x). */
+        const char *ns = (iv.t == 1) ? iv.s
+                       : (iv.t == 3 || iv.t == 6) ? "" : mochi_val_str(iv);
+        o += (size_t)snprintf(out + o, need - o, "%s", ns ? ns : "");
     }
     out[o] = 0; return out;
 }
@@ -1212,6 +1305,14 @@ static inline mochi_val mochi_dyn_at(mochi_val v, int i) {
     if (v.t == 4 && v.p) return mochi_array_at((mochi_array *)v.p, i);
     if (v.t == 1 && v.s) return mochi_str(mochi_str_at(v.s, i));
     return mochi_undef();
+}
+/* JS `+` on two tagged values: string + anything is CONCATENATION ("1"+"two"),
+- * otherwise numeric addition. mochi_val_num(a)+mochi_val_num(b) alone loses
+ * the string case (1+"two" would give 1 instead of "1two"). */
+static inline mochi_val mochi_dyn_add(mochi_val a, mochi_val b) {
+    if (a.t == 1 || b.t == 1)
+        return mochi_str(mochi_str_concat2(mochi_val_str(a), mochi_val_str(b)));
+    return mochi_num(mochi_val_num(a) + mochi_val_num(b));
 }
 static inline mochi_val mochi_dyn_concat(mochi_val v, mochi_val other) {
     if (v.t == 4 && v.p) {
