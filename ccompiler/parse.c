@@ -271,6 +271,10 @@ static CmcNode *parse_primary(Parser *p) {
             CmcNode *n = new_node(p, N_STR);
             n->str = p->cur.text.ptr;
             n->str_len = p->cur.text.len;
+            n->is_regex = p->cur.is_regex;
+            if (p->cur.regex_flags[0])
+                n->regex_flags = cmc_arena_strndup(p->arena, p->cur.regex_flags,
+                                                   strlen(p->cur.regex_flags));
             next(p);
             return n;
         }

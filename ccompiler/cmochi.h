@@ -89,6 +89,8 @@ typedef struct {
     CmcSlice   text;       /* zero-copy slice into source               */
     double     num;        /* numeric value (TK_NUM)                    */
     int64_t    bigint;     /* bigint value (TK_BIGINT)                  */
+    int        is_regex;   /* TK_STR lexed from a regex literal         */
+    char       regex_flags[8]; /* trailing /gimsy subset               */
     int        line, col;
 } CmcToken;
 
@@ -139,6 +141,8 @@ struct CmcNode {
     int64_t     bigint;
     const char *str;         /* NUL-terminated arena copy (strings/idents) */
     size_t      str_len;     /* decoded string length, may include NUL bytes */
+    int         is_regex;    /* N_STR is a regex literal body, not a string  */
+    const char *regex_flags; /* arena copy of the /gimsy subset, may be NULL  */
     int         boolval;
     /* identifiers / binding */
     const char *name;

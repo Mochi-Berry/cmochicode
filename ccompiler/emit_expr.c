@@ -4293,6 +4293,17 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
             CmcSym *asym = cmc_env_decl(&em->env, "arguments", CT_MOCHI_VAL, SYM_LOCAL);
             asym->cname = "__cmc_arguments";
         }
+        /* declare shared reference-count cells for closure-captured let/var
+         * (the capture_ref_prepass ones — the for-head loop cells are already
+         * declared by the loop emitter, so filter on the __cmc_rc_ prefix) */
+        for (int i = 0; i < em->ref_n; i++)
+            if (em->ref_name[i] && em->ref_cell[i] &&
+                strncmp(em->ref_cell[i], "__cmc_rc_", 9) == 0) {
+                CmcSym *cs = cmc_env_lookup(&em->env, em->ref_name[i]);
+                const char *tn = cs ? cmc_type_name(cs->type) : "int";
+                e_linef(em, "%s *%s = (%s *)CMC_ALLOC(sizeof(%s)); *%s = 0;",
+                        tn, em->ref_cell[i], tn, tn, em->ref_cell[i]);
+            }
         int save_top = em->top_level;
         em->top_level = 0;
         const char *save_gen = em->gen_values;

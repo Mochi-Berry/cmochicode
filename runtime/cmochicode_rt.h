@@ -2261,6 +2261,15 @@ static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int 
     int plen = (int)strlen(p);
     if (pi >= plen) return si;
     if (p[pi] == ')') return si;
+    /* anchors: ^ matches only at the string start, $ only at the end */
+    if (p[pi] == '^') {
+        if (si != 0) return -1;
+        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
+    }
+    if (p[pi] == '$') {
+        if (si != slen) return -1;
+        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
+    }
     int atom_end;
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
@@ -2338,6 +2347,32 @@ static const char *mochi_regex_replace(const char *s, const char *pat, const cha
     }
     out[o] = 0;
     return out;
+}
+
+/* RegExp literal support: /pattern/flags boxes into a tiny object. The
+ * emitter's CT_OBJ convention stores a RAW pointer in the expression's code
+ * slot and wraps it with mochi_obj_box() only where a mochi_val is needed,
+ * so mochi_regex_box() returns the object pointer (not a mochi_val), and the
+ * pattern/test accessors take that same raw pointer. The matching backend is
+ * the same cmc_re_* engine the string .match/.replace paths already use. */
+typedef struct { const char *pattern; const char *flags; } CmcRegexObj;
+
+static void *mochi_regex_box(const char *pattern, const char *flags) {
+    CmcRegexObj *r = (CmcRegexObj *)CMC_ALLOC(sizeof *r);
+    if (!r) return NULL;
+    r->pattern = mochi_map_strdup(pattern ? pattern : "");
+    r->flags   = mochi_map_strdup(flags ? flags : "");
+    return r;
+}
+static const char *mochi_regex_pattern(const void *v) {
+    if (!v) return "";
+    return ((const CmcRegexObj *)v)->pattern;
+}
+static int mochi_regex_test(const void *v, const char *s) {
+    if (!v) return 0;
+    const char *pat = ((const CmcRegexObj *)v)->pattern;
+    int ms, me, ng; CmcReCaps caps;
+    return cmc_re_first(s, pat, 0, &ms, &me, &caps, &ng);
 }
 
 #endif /* CMOCHICODE_RT_H */
