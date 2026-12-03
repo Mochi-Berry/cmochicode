@@ -605,6 +605,15 @@ static inline const char *mochi_fmt_num_js(double v) {
         snprintf(p, 40, "%.*g", prec, v);
         if (strtod(p, NULL) == v) break;
     }
+    /* %g pads the exponent to 2 digits (1e-07); JS prints it plainly (1e-7).
+     * Also handles MSVC's 3-digit exponent (1e-007 -> 1e-7). */
+    for (char *e = p; (e = strchr(e, 'e')); e++) {
+        char *d = e + 1;
+        if (*d == '+' || *d == '-') d++;
+        char *z = d;
+        while (*z == '0') z++;
+        if (*z) memmove(d, z, strlen(z) + 1);
+    }
     return p;
 }
 static inline const char *mochi_val_str_js(mochi_val v){
