@@ -242,15 +242,43 @@ static void emit_destruct_pattern(Emit *em, CmcNode *pat, EStr src) {
             }
         }
     } else if (pat->kind == N_DESTRUCT_ARR) {
-        for (int j = 0; j < pat->nelems; j++) {
-            CmcNode *el = pat->elems[j];
-            if (!el) continue;
-            if (el->kind == N_IDENT) {
-                if (!cmc_env_lookup(&em->env, el->name))
-                    e_linef(em, "mochi_val %s;", el->name);
-                cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_LOCAL);
-                e_linef(em, "%s = mochi_array_get(%s, %d);", el->name, src.code, j);
-            } else if (el->kind == N_DESTRUCT_OBJ || el->kind == N_DESTRUCT_ARR) {
+            for (int j = 0; j < pat->nelems; j++) {
+                CmcNode *el = pat->elems[j];
+                if (!el) continue;
+                /* `[a, ...rest]` — the rest binding collects every element from j on,
+                 * not element j alone */
+                if (el->is_rest && el->kind == N_IDENT) {
+                    if (!cmc_env_lookup(&em->env, el->name))
+                        e_linef(em, "mochi_val %s;", el->name);
+                    cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_LOCAL);
+                    e_linef(em, "%s = mochi_arr_box(mochi_array_slice(mochi_arr_or_empty(%s), %d, mochi_arr_or_empty(%s)->len));",
+                                            el->name, src.code, j, src.code);
+                    continue;
+                }
+                /* `[a, b = 7]` — default applies only when the element is undefined */
+                if (el->kind == N_ASSIGN && el->lhs && el->lhs->kind == N_IDENT) {
+                    CmcNode *id = el->lhs;
+                    if (!cmc_env_lookup(&em->env, id->name))
+                        e_linef(em, "mochi_val %s;", id->name);
+                    cmc_env_decl(&em->env, id->name, CT_MOCHI_VAL, SYM_LOCAL);
+                    const char *tn = tmp_name(em, "__dfl");
+                    e_linef(em, "mochi_val %s = mochi_array_get(mochi_arr_or_empty(%s), %d);", tn, src.code, j);
+                    EStr dfl = emit_expr(em, el->rhs);
+                    flush_pre(em);
+                    e_linef(em, "%s = (mochi_val_is_undef(%s) ? (%s) : %s);", id->name, tn, dfl.code, tn);
+                    continue;
+                }
+                if (el->kind == N_IDENT) {
+                                if (!cmc_env_lookup(&em->env, el->name))
+                                    e_linef(em, "mochi_val %s;", el->name);
+                                cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_LOCAL);
+                                /* a nested array source may already be a mochi_array*, in which
+                                 * case it is passed through directly rather than boxed */
+                                if (src.type == CT_ARR)
+                                    e_linef(em, "%s = mochi_array_get(%s, %d);", el->name, src.code, j);
+                                else
+                                    e_linef(em, "%s = mochi_array_get(mochi_arr_or_empty(%s), %d);", el->name, src.code, j);
+                } else if (el->kind == N_DESTRUCT_OBJ || el->kind == N_DESTRUCT_ARR) {
                 const char *tn = tmp_name(em, "__nst");
                 e_linef(em, "mochi_val %s = mochi_array_get(%s, %d);", tn, src.code, j);
                 emit_destruct_pattern(em, el, estr(tn, CT_MOCHI_VAL, 0, 0, NULL));
@@ -302,7 +330,22 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                                 }
                             }
                             CmcSym *gs = cmc_env_lookup(&em->env, target->name);
-                if (!gs) gs = cmc_env_decl(&em->env, target->name, e.type, SYM_GLOBAL);
+                                            /* `new Map()/Set()/Error()/...` are boxed runtime values; the
+                                             * static pre-pass types every `new` as double, which would
+                                             * declare the global as a plain double and lose the object. */
+                                            if (d->rhs && d->rhs->is_new && d->rhs->obj &&
+                                                                d->rhs->obj->kind == N_IDENT) {
+                                                static const char *boxed_new[] = {"Map","Set","ArrayBuffer","Uint8Array",
+                                                                                  "Proxy","Error","Function",NULL};
+                                                for (int bi = 0; boxed_new[bi]; bi++)
+                                                    if (!strcmp(d->rhs->obj->name, boxed_new[bi])) {
+                                                        e.type = CT_MOCHI_VAL;
+                                                        e.struct_name = NULL; e.ptr = 0;
+                                                        if (gs) { gs->storage_type = CT_MOCHI_VAL; gs->type = CT_MOCHI_VAL; }
+                                                        break;
+                                                    }
+                                            }
+                                            if (!gs) gs = cmc_env_decl(&em->env, target->name, e.type, SYM_GLOBAL);
                 CmcType gt = (gs->storage_type != CT_UNKNOWN) ? gs->storage_type : gs->type;
                 if (gt == CT_UNKNOWN || gt == CT_VOID) gt = e.type;
                 if (gt == CT_STR) co_str(em, &r, e);
@@ -310,7 +353,7 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                 else if (cmc_is_numeric(gt)) co_num(em, &r, e);
                 else if (gt == CT_MOCHI_VAL) co_box(&r, e);
                 else b_putf(&r, "(%s)", e.code);
-                e_linef(em, "%s = %s;", target->name, r.s);
+                e_linef(em, "%s = %s;", (gs && gs->kind == SYM_GLOBAL) ? gs->cname : target->name, r.s);
                 free(r.s);
                 continue;
             }
@@ -365,20 +408,41 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                         }
                     }
                 } else {
-                    for (int j = 0; j < target->nelems; j++) {
-                        CmcNode *el = target->elems[j];
-                        if (!el || el->kind != N_IDENT) continue;
-                        cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_GLOBAL);
-                        const char *arr = src.code;
-                        Buf ab; b_init(&ab);
-                        if (src.type != CT_ARR) {
-                            b_putf(&ab, "mochi_arr_or_empty(%s)", src.code);
-                            arr = ab.s;
-                        }
-                        e_linef(em, "%s = mochi_array_get(%s, %d);", el->name, arr, j);
-                        free(ab.s);
-                    }
-                }
+                                    const char *arr = src.code;
+                                    Buf ab; b_init(&ab);
+                                    if (src.type != CT_ARR) {
+                                        b_putf(&ab, "mochi_arr_or_empty(%s)", src.code);
+                                        arr = ab.s;
+                                    }
+                                    for (int j = 0; j < target->nelems; j++) {
+                                        CmcNode *el = target->elems[j];
+                                        if (!el) continue;
+                                        /* `[..., ...rest]` collects every remaining element, not one */
+                                        if (el->is_rest && el->kind == N_IDENT) {
+                                            cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_GLOBAL);
+                                            e_linef(em, "%s = mochi_arr_box(mochi_array_slice(%s, %d, %s->len));",
+                                                    el->name, arr, j, arr);
+                                            continue;
+                                        }
+                                        /* `[a, b = 7]` — default only when the element is undefined */
+                                        if (el->kind == N_ASSIGN && el->lhs && el->lhs->kind == N_IDENT) {
+                                            CmcNode *id = el->lhs;
+                                            cmc_env_decl(&em->env, id->name, CT_MOCHI_VAL, SYM_GLOBAL);
+                                            const char *tn = tmp_name(em, "__dfl");
+                                                                        e_linef(em, "mochi_val %s = mochi_array_get(%s, %d);", tn, arr, j);
+                                                                        EStr dfl = emit_expr(em, el->rhs);
+                                                                        flush_pre(em);
+                                                                        Buf db; b_init(&db); co_box(&db, dfl);   /* default may be a double */
+                                                                        e_linef(em, "%s = (mochi_val_is_undef(%s) ? (%s) : %s);", id->name, tn, db.s, tn);
+                                                                        free(db.s);
+                                            continue;
+                                        }
+                                        if (el->kind != N_IDENT) continue;
+                                        cmc_env_decl(&em->env, el->name, CT_MOCHI_VAL, SYM_GLOBAL);
+                                        e_linef(em, "%s = mochi_array_get(%s, %d);", el->name, arr, j);
+                                    }
+                                    free(ab.s);
+                                }
                 continue;
             }
         }
@@ -569,6 +633,7 @@ void emit_block(Emit *em, CmcNode *n) {
 }
 
 void emit_while(Emit *em, CmcNode *n) {
+    em->pending_lbl = -1;   /* a labelled while has no C continue target */
     if (em->ctx->aot_hints) e_line(em, "/* @mochi.hot_loop */");
     EStr c = emit_expr(em, n->test);
     Buf cond; b_init(&cond);
@@ -644,15 +709,25 @@ void emit_for(Emit *em, CmcNode *n) {
         free(cond.s);
     }
     b_put(&head, "; ");
+    /* A labelled `for` loop needs a real continue target: C's `continue` only
+     * reaches the innermost loop, and `continue outer` must run the OUTER
+     * loop's update clause. So the update is moved out of the header into the
+     * body, prefixed by the loop's continue label. */
+    int li = em->pending_lbl; em->pending_lbl = -1;
+        int labelled = (li >= 0 && li < em->lbl_d);
+        const char *cont_lbl = labelled ? em->lbl_cont[li] : NULL;
+    Buf updbuf; b_init(&updbuf);
     if (n->update && !defer_update) {
         /* for-update: the value is discarded, so i++/i-- lower to i += 1 directly */
         if (n->update->kind == N_UPDATE && n->update->lhs->kind == N_IDENT) {
             CmcSym *s = cmc_env_lookup(&em->env, n->update->lhs->name);
             const char *t = s ? s->cname : n->update->lhs->name;
-            b_putf(&head, "%s %s= 1", t, n->update->op > 0 ? "+" : "-");
+            if (labelled) b_putf(&updbuf, "%s %s= 1", t, n->update->op > 0 ? "+" : "-");
+            else b_putf(&head, "%s %s= 1", t, n->update->op > 0 ? "+" : "-");
         } else {
             EStr u = emit_expr(em, n->update);
-            b_put(&head, u.code);
+            if (labelled) b_put(&updbuf, u.code);
+            else b_put(&head, u.code);
         }
     }
     b_put(&head, ") {");
@@ -682,8 +757,12 @@ void emit_for(Emit *em, CmcNode *n) {
         free(head.s);
         em->indent++;
         int saved_sw_f = em->sw_d; em->sw_d = 0;
-        emit_stmt(em, n->stmt);
-        em->sw_d = saved_sw_f;
+                if (cont_lbl && li >= 0) em->lbl_hascont[li] = 1;
+                const char *saved_cc = em->cur_cont;
+                em->cur_cont = cont_lbl;
+                emit_stmt(em, n->stmt);
+                em->cur_cont = saved_cc;
+                em->sw_d = saved_sw_f;
         if (cellvar && !defer_update) {
         CmcSym *ls2 = cmc_env_lookup(&em->env, n->init->stmts[0]->lhs->name);
         e_linef(em, "*%s = %s;", cellvar, ls2 ? ls2->cname : n->init->stmts[0]->lhs->name);
@@ -692,16 +771,25 @@ void emit_for(Emit *em, CmcNode *n) {
         CmcSym *ls2 = cmc_env_lookup(&em->env, n->init->stmts[0]->lhs->name);
         /* publish this iteration's value, run the update, publish again: a
          * closure called after the loop sees the final value (JS `var`) */
+        if (cont_lbl) e_linef(em, "%s: ;", cont_lbl);
         e_linef(em, "*%s = %s;", cellvar, ls2 ? ls2->cname : n->init->stmts[0]->lhs->name);
         e_linef(em, "%s;", upd_text);
         e_linef(em, "*%s = %s;", cellvar, ls2 ? ls2->cname : n->init->stmts[0]->lhs->name);
     }
+    if (cont_lbl) {
+        /* the update clause lives here now, so `continue` (this loop) and
+         * `continue lbl` (from an inner loop) both land on it */
+        if (updbuf.s && updbuf.s[0]) e_linef(em, "%s: %s;", cont_lbl, updbuf.s);
+        else e_linef(em, "%s: ;", cont_lbl);
+    }
+    free(updbuf.s);
     em->indent--;
     e_line(em, "}");
     if (cellvar) em->ref_n--;
 }
 
 void emit_forof(Emit *em, CmcNode *n) {
+    em->pending_lbl = -1;   /* for-of has no update clause to label */
     if (em->ctx->aot_hints) e_line(em, "/* @mochi.hot_loop */");
     EStr arr = emit_expr(em, n->test);
     flush_pre(em);
@@ -739,6 +827,7 @@ void emit_forof(Emit *em, CmcNode *n) {
 }
 
 void emit_forin(Emit *em, CmcNode *n) {
+    em->pending_lbl = -1;   /* for-in has no update clause to label */
     if (em->ctx->aot_hints) e_line(em, "/* @mochi.hot_loop */");
     EStr obj = emit_expr(em, n->test);
     flush_pre(em);
@@ -927,6 +1016,7 @@ void emit_stmt(Emit *em, CmcNode *n) {
         case N_IF: emit_if(em, n); break;
         case N_WHILE: emit_while(em, n); break;
         case N_DOWHILE: {
+                    em->pending_lbl = -1;   /* no C continue target for do-while */
                     e_line(em, "do {");
                     em->indent++;
                     int saved_sw_dw = em->sw_d; em->sw_d = 0;
@@ -944,7 +1034,16 @@ void emit_stmt(Emit *em, CmcNode *n) {
         case N_FOROF: emit_forof(em, n); break;
         case N_FORIN: emit_forin(em, n); break;
         case N_RETURN: {
-            CmcType rt = em->cur_fn ? fn_return_type(em->cur_fn) : CT_VOID;
+                    /* JS runs every enclosing `finally` before the function returns.
+                     * Walk the stack innermost-first and emit each finally body here;
+                     * fin_d is cleared while emitting so a `return` INSIDE a finally
+                     * does not re-enter this path and loop. */
+                    if (em->fin_d > 0) {
+                        int nfin = em->fin_d;
+                        em->fin_d = 0;
+                        for (int fi = nfin - 1; fi >= 0; fi--) emit_stmt(em, em->fin_stk[fi]);
+                    }
+                    CmcType rt = em->cur_fn ? fn_return_type(em->cur_fn) : CT_VOID;
             if (n->lhs) {
                 EStr e = emit_expr(em, n->lhs);
                 Buf r; b_init(&r);
@@ -982,9 +1081,15 @@ void emit_stmt(Emit *em, CmcNode *n) {
                     if (is_loop && em->lbl_d < 16) {
                         em->lbl_js[em->lbl_d] = n->name;
                         snprintf(em->lbl_end[em->lbl_d], 48, "__cmc_lbl_end_%d", em->sw_n++);
+                        snprintf(em->lbl_cont[em->lbl_d], 48, "__cmc_lbl_cont_%d", em->sw_n++);
+                        em->lbl_hascont[em->lbl_d] = 0;
                         em->lbl_loopd[em->lbl_d] = em->loop_d;
-                        em->lbl_d++;
-                        pushed = 1;
+                                                em->lbl_d++;
+                                                /* the loop emitter right below consumes this to know it
+                                                 * is the labelled loop (a `for` then owns a continue
+                                                 * label for `continue lbl` from inner loops) */
+                                                em->pending_lbl = em->lbl_d - 1;
+                                                pushed = 1;
                     }
                     emit_stmt(em, st);
                     if (pushed) {
@@ -1020,14 +1125,22 @@ void emit_stmt(Emit *em, CmcNode *n) {
                         for (int i = em->lbl_d - 1; i >= 0; i--)
                             if (em->lbl_js[i] && strcmp(em->lbl_js[i], n->name) == 0) { hit = i; break; }
                     }
-                    /* `continue lbl` is only expressible when the labelled loop is the
-                     * innermost one: C cannot jump to an outer loop's update clause. */
-                    if (hit >= 0 && em->loop_d - em->lbl_loopd[hit] == 1) {
+                    /* `continue lbl` must run the TARGET loop's update clause.
+                     * C's `continue` only reaches the innermost loop, so a
+                     * labelled `for` gets a real label at its update (see
+                     * emit_for) and the jump targets that label. */
+                    if (hit >= 0 && em->lbl_hascont[hit]) {
+                        e_linef(em, "goto %s;", em->lbl_cont[hit]);
+                    } else if (hit >= 0 && em->loop_d - em->lbl_loopd[hit] == 1) {
                         e_line(em, "continue;");
                     } else if (hit >= 0) {
                         fprintf(stderr, "cmochi: error: 'continue %s' targets a non-innermost "
                                         "loop, which C has no jump for\n", n->name);
                         e_line(em, "continue;");
+                    } else if (em->cur_cont) {
+                        /* plain `continue` inside a labelled for-loop: the
+                         * update clause moved into the body, so jump to it */
+                        e_linef(em, "goto %s;", em->cur_cont);
                     } else {
                         e_line(em, "continue;");
                     }
@@ -1046,45 +1159,58 @@ void emit_stmt(Emit *em, CmcNode *n) {
             break;
         }
         case N_TRY: {
-            /* try { ... } catch (e) { ... }
-             * setjmp MUST be inline here: a longjmp into a frame that has
-             * already returned is UB, so the buffer is a local of this very
-             * function and only registered with the runtime frame stack. */
-            e_linef(em, "{");
-            const char *jb = tmp_name(em, "jb");
-            e_linef(em, "MochiJmpBuf %s;", jb);
-            e_linef(em, "if (cmc_setjmp(%s) == 0) {", jb);
-            em->indent++;
-            e_linef(em, "mochi_try_push(&%s);", jb);
-            em->try_depth++;
-            emit_stmt(em, n->stmt);
-            em->try_depth--;
-            e_line(em, "mochi_try_pop();");
-            em->indent--;
-            e_line(em, "} else {");
-            em->indent++;
-            e_line(em, "mochi_try_pop();");   /* the throw did not pop for us */
-            if (n->alt) {
-                if (n->third && n->third->kind == N_IDENT) {
-                    cmc_env_decl(&em->env, n->third->name, CT_MOCHI_VAL, SYM_LOCAL);
-                    e_linef(em, "mochi_val %s = mochi_last_thrown_value;", n->third->name);
+                    /* try { ... } catch (e) { ... } finally { ... }
+                     * setjmp MUST be inline here: a longjmp into a frame that has
+                     * already returned is UB, so the buffer is a local of this very
+                     * function and only registered with the runtime frame stack.
+                     * n->stmt = try body, n->alt = catch body, n->cons = finally body. */
+                    e_linef(em, "{");
+                    const char *jb = tmp_name(em, "jb");
+                    e_linef(em, "MochiJmpBuf %s;", jb);
+                    e_linef(em, "int %s_hit = (cmc_setjmp(%s) != 0);", jb, jb);
+                    e_linef(em, "if (!%s_hit) {", jb);
+                    em->indent++;
+                    e_linef(em, "mochi_try_push(&%s);", jb);
+                    /* the finally must run on the way out of the try body AND of the
+                     * catch body, so it stays on the stack until both are emitted */
+                    if (n->cons && em->fin_d < 8) em->fin_stk[em->fin_d++] = n->cons;
+                    em->try_depth++;
+                    emit_stmt(em, n->stmt);
+                    em->try_depth--;
+                    e_line(em, "mochi_try_pop();");
+                    em->indent--;
+                    e_line(em, "} else {");
+                    em->indent++;
+                    e_line(em, "mochi_try_pop();");   /* the throw did not pop for us */
+                    if (n->alt) {
+                        if (n->third && n->third->kind == N_IDENT) {
+                            cmc_env_decl(&em->env, n->third->name, CT_MOCHI_VAL, SYM_LOCAL);
+                            e_linef(em, "mochi_val %s = mochi_last_thrown_value;", n->third->name);
+                        }
+                        emit_stmt(em, n->alt);
+                    }
+                    em->indent--;
+                    e_line(em, "}");
+                    if (n->cons) emit_stmt(em, n->cons);
+                    /* a try WITHOUT a catch must rethrow once the finally has run:
+                     * swallowing the exception here would break the enclosing handler */
+                    if (n->cons && !n->alt)
+                        e_linef(em, "if (%s_hit) mochi_throw_value(mochi_last_thrown_value);", jb);
+                    if (n->cons && em->fin_d > 0) em->fin_d--;
+                    e_line(em, "}");
+                    break;
                 }
-                emit_stmt(em, n->alt);
-            }
-            em->indent--;
-            e_line(em, "}");
-            if (n->cons) emit_stmt(em, n->cons);
-            e_line(em, "}");
-            break;
-        }
         case N_EXPRSTMT: {
-            EStr e = emit_expr(em, n->lhs);
-            flush_pre(em);
-            if (e.type != CT_VOID && e.type != CT_UNDEF) {
-                e_linef(em, "(void)(%s);", e.code);
-            }
-            break;
-        }
+                    EStr e = emit_expr(em, n->lhs);
+                    flush_pre(em);
+                    /* A void/undefined typed expression can still be a call with side
+                     * effects (super(n), a void method). Dropping it by type silently
+                     * discarded the statement, so emit whenever the code is non-empty. */
+                    if (e.code && e.code[0]) {
+                        e_linef(em, "(void)(%s);", e.code);
+                    }
+                    break;
+                }
         default: break;
     }
 }

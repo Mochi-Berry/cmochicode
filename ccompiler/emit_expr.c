@@ -186,11 +186,31 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
             return estr(b.s, CT_INT, 0, 0, NULL);
         }
     if (o.type == CT_MOCHI_VAL && strcmp(prop, "length") == 0) {
+                Buf b; b_init(&b);
+                b_putf(&b, "mochi_val_length(%s)", o.code);
+                return estr(b.s, CT_INT, 0, 0, NULL);
+            }
+        /* ---- typed primitive receivers: array / string ----
+         * `a.length` / `s.length` are fields (handled above); every OTHER property
+         * of a typed array or string is a prototype method or a missing property.
+         * The typed fall-through below emitted `a.nope` as a bogus C member
+         * access, whose static type made `typeof a.nope` answer "number" and
+         * `a.nope === undefined` answer false. mochi_method_value lowers both
+         * cases to JS: a boxed method value (typeof "function") for a name the
+         * runtime can dispatch, undefined otherwise. A direct CALL (`a.map(cb)`)
+         * dispatches statically before reaching this function, so this branch
+         * never pays for the boxing on the hot path. */
+        if ((o.type == CT_ARR || o.type == CT_STR) && strcmp(prop, "length") != 0) {
+            Buf recv; b_init(&recv);
+            if (o.type == CT_ARR) b_putf(&recv, "mochi_arr_box(%s)", o.code);
+            else b_putf(&recv, "mochi_str(%s)", o.code);
+            Buf k; b_init(&k); c_lit(&k, prop);
             Buf b; b_init(&b);
-            b_putf(&b, "mochi_val_length(%s)", o.code);
-            return estr(b.s, CT_INT, 0, 0, NULL);
+            b_putf(&b, "mochi_method_value(%s, %s)", recv.s, k.s);
+            free(recv.s); free(k.s);
+            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
         }
-    if (o.type == CT_MOCHI_VAL) {
+        if (o.type == CT_MOCHI_VAL) {
         Buf b; b_init(&b);
         Buf k; b_init(&k); c_lit(&k, prop);
         b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
@@ -249,11 +269,18 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
         /* object/array fields hold POINTERS: member_base must use `->` */
         return estr(b.s, t, 0, (t == CT_OBJ || t == CT_ARR) ? 1 : 0, inner_sn);
     }
-    Buf b; b_init(&b);
-    member_base(em, &b, o);
-    b_put(&b, cmc_field_ident(prop));
-    return estr(b.s, CT_UNKNOWN, o.escapes, o.ptr, NULL);
-}
+    /* numeric receiver: a double is not a struct, so `x.toFixed` cannot be a
+         * field. Number.prototype methods are served by the runtime instead. */
+        if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                && prop && !strcmp(prop, "toFixed")) {
+            return estr("mochi_fn_box_n(mochi_num_tofixed_shim, NULL, \"toFixed\")",
+                              CT_MOCHI_VAL, 0, 0, NULL);
+        }
+        Buf b; b_init(&b);
+        member_base(em, &b, o);
+        b_put(&b, cmc_field_ident(prop));
+        return estr(b.s, CT_UNKNOWN, o.escapes, o.ptr, NULL);
+    }
 
 /* ---- dynamic string-key dispatch for objects ----
  * `obj[k]` with a runtime (non-const) key cannot be a static struct field
@@ -766,6 +793,33 @@ EStr emit_bin(Emit *em, CmcNode *n) {
             }
             return estr(b.s, CT_BOOL, 0, 0, NULL);
         }
+        case TK_INSTANCEOF: {
+            /* `x instanceof C`: the right side names a class. Instances are
+             * shaped structs, so the test is "the instance's shape is that class
+             * or any of its bases" - resolved at compile time from the class
+             * registry. A boxed (dynamically typed) left side has no shape, so
+             * it answers false rather than guessing. */
+            int match = 0;
+            if (n->rhs && n->rhs->kind == N_IDENT && n->rhs->name) {
+                const char *sh = l.struct_name;
+                for (int guard = 0; guard < 16 && sh; guard++) {
+                    const char *cn = NULL, *cb = NULL;
+                    for (int ci = 0; ci < em->cl_n; ci++)
+                        if (em->cl_struct[ci] && !strcmp(em->cl_struct[ci], sh)) {
+                            cn = em->cl_name[ci]; cb = em->cl_base[ci]; break;
+                        }
+                    if (!cn) break;
+                    if (!strcmp(cn, n->rhs->name)) { match = 1; break; }
+                    sh = NULL;
+                    for (int ci = 0; ci < em->cl_n; ci++)
+                        if (em->cl_name[ci] && cb && !strcmp(em->cl_name[ci], cb)) {
+                            sh = em->cl_struct[ci]; break;
+                        }
+                }
+            }
+            b_putf(&b, "(%d)", match ? 1 : 0);
+            return estr(b.s, CT_BOOL, 0, 0, NULL);
+        }
         case TK_IN: {
             /* `key in obj`: runtime membership over the shape's fields and
              * its overflow map */
@@ -834,8 +888,13 @@ EStr emit_bin(Emit *em, CmcNode *n) {
             free(rb.s);
             return estr(b.s, l.type == CT_MOCHI_VAL ? CT_MOCHI_VAL : l.type, 0, 0, NULL);
         }
-        default: b_putf(&b, "(%s %s %s)", l.code, r.code);
-            return estr(b.s, CT_UNKNOWN, 0, 0, NULL);
+        default:
+                    /* an operator with no lowering: emit a warning and a compile-time
+                     * false. (The old form printed three %s for two arguments, which
+                     * is undefined behaviour and produced garbage C.) */
+                    fprintf(stderr, "cmochi: warning: operator (op %d) is not lowered; emitting 0\n", (int)n->op);
+                    b_putf(&b, "(0)");
+                    return estr(b.s, CT_BOOL, 0, 0, NULL);
     }
 }
 
@@ -1302,6 +1361,59 @@ EStr emit_array(Emit *em, CmcNode *n) {
     return estr(b.s, CT_ARR, 1, 1, NULL);
 }
 
+/* lift an object-literal method (also getters/setters) to a static C function
+ * that takes the receiver as `struct sn *this_`. Without this the body's `this`
+ * resolved to mochi_this() — an unset runtime slot — so `this.v` read garbage.  */
+static const char *emit_objmethod_lift(Emit *em, CmcNode *fn, const char *sn, CmcType *ret_out) {
+    char fnbuf[64];
+    snprintf(fnbuf, sizeof fnbuf, "__cmc_om_%d", em->fnid++);
+    const char *fnname = cmc_arena_strndup(em->ctx->arena, fnbuf, strlen(fnbuf));
+    int np = fn ? fn->nparams : 0;
+    CmcType ret = class_ret_type(fn ? fn->body : NULL, sn);
+        if (ret == CT_UNKNOWN) ret = fn_return_type(fn);
+        if (ret == CT_UNKNOWN || ret == CT_VOID) ret = CT_INT;
+    Buf sig; b_init(&sig);
+    char retbuf[64]; const char *retty = cmc_type_name(ret);
+    if (ret == CT_OBJ) { snprintf(retbuf, sizeof retbuf, "struct %s *", sn); retty = retbuf; }
+    b_putf(&sig, "static %s %s(struct %s *this_", retty, fnname, sn);
+    cmc_env_push(&em->env, em->ctx->arena);
+    CmcSym *ts = cmc_env_decl(&em->env, "this", CT_OBJ, SYM_PARAM);
+    ts->cname = "this_";
+    ts->struct_name = sn;
+    for (int i = 0; i < np; i++) {
+        CmcNode *pn = fn->params[i];
+        const char *nm = (pn && pn->kind == N_IDENT) ? pn->name :
+                         ((pn && pn->kind == N_ASSIGN && pn->lhs && pn->lhs->kind == N_IDENT)
+                           ? pn->lhs->name : "p");
+        CmcType pt = class_param_type(fn ? fn->body : NULL, sn, nm);
+        if (pt == CT_UNKNOWN || pt == CT_VOID) pt = CT_DOUBLE;
+        b_putf(&sig, ", %s %s", cmc_type_name(pt), nm);
+        cmc_env_decl(&em->env, nm, pt, SYM_PARAM);
+    }
+    b_put(&sig, ") {");
+    Buf save = em->out;
+    Buf body; b_init(&body);
+    em->out = body;
+    const char *save_this = em->this_name;
+    em->this_name = "this_";
+    em->indent++;
+    e_line(em, sig.s);
+    if (fn && fn->body) emit_stmt(em, fn->body);
+    em->indent--;
+    em->this_name = save_this;
+    e_line(em, "}");
+    cmc_env_pop(&em->env);
+    body = em->out;            /* refreshed after a realloc */
+    em->out = save;
+    if (!em->fn_extra.s) b_init(&em->fn_extra);
+    b_put(&em->fn_extra, body.s);
+    b_put(&em->fn_extra, "\n");
+    free(body.s);
+    free(sig.s);
+    if (ret_out) *ret_out = ret;
+    return fnname;
+}
+
 EStr emit_object(Emit *em, CmcNode *n) {
     int np = n->nprops;
     /* emit all values first so spread sources reveal their struct_name */
@@ -1396,37 +1508,61 @@ EStr emit_object(Emit *em, CmcNode *n) {
         }
         if (pr->key == NULL) continue;
         if (pr->value && (pr->value->kind == N_ARROW || pr->value->kind == N_FUNC)) {
-            /* shorthand method: lift to a static fn, record the inline mapping.
-             * Flush first: the lifted fn must not capture this literal's
-             * pending field assignments. */
-            flush_pre(em);
-            EStr fe = emit_expr(em, pr->value);
-            /* emit_arrow returns a box expression `mochi_fn_box_n(__shim_FN,
-             * NULL, "FN")` — extract FN so call sites invoke the C function
-             * directly rather than calling the box value. */
-            const char *feC = fe.code;
-            {
-                const char *sh = strstr(fe.code, "__shim_");
-                if (sh) {
-                    sh += 7;
-                    const char *q = strchr(sh, ',');
-                    if (q) {
-                        size_t fl = (size_t)(q - sh);
-                        char *fnn = (char *)malloc(fl + 1);
-                        memcpy(fnn, sh, fl); fnn[fl] = 0;
-                        feC = fnn;
+                    /* method or accessor: lift to a static fn with a `this_` receiver so
+                     * `this` binds. Flush first: the lifted fn must not capture this
+                     * literal's pending field assignments. */
+                    flush_pre(em);
+                    if (pr->is_getter || pr->is_setter) {
+                        /* accessor: never a data field. Register it so member READ goes
+                         * to the getter and member WRITE to the setter. */
+                        CmcType aret = CT_INT;
+                        const char *afn = emit_objmethod_lift(em, pr->value, sn, &aret);
+                        if (em->m_n < 64) {
+                            em->m_shape[em->m_n]  = sn;
+                            em->m_field[em->m_n]  = pr->key;
+                            em->m_fn[em->m_n]     = afn;
+                            em->m_node[em->m_n]   = pr->value;
+                            em->m_nparams[em->m_n] = pr->value->nparams;
+                            em->m_ret[em->m_n]    = aret;
+                            em->m_guarded[em->m_n] = 0;
+                            em->m_is_getter[em->m_n] = pr->is_getter;
+                            em->m_is_setter[em->m_n] = pr->is_setter;
+                            em->m_n++;
+                        }
+                        continue;
                     }
-                }
-            }
+                    /* shorthand method: lift through emit_arrow so the CLOSURE CAPTURE machinery
+                                 * (fv_walk / the per-literal upvalue struct) still runs — that is what
+                                 * lets a method read an enclosing local. The arrow lifter binds no
+                                 * `this`, so a plain method body that uses `this` stays unsupported
+                                 * (documented gap); accessors go through emit_objmethod_lift instead. */
+                                EStr fe = emit_expr(em, pr->value);
+                                /* emit_arrow returns a box expression `mochi_fn_box_n(__shim_FN,
+                                 * NULL, "FN")` — extract FN so call sites invoke the C function
+                                 * directly rather than calling the box value. */
+                                const char *feC = fe.code;
+                                {
+                                    const char *sh = strstr(fe.code, "__shim_");
+                                    if (sh) {
+                                        sh += 7;
+                                        const char *q = strchr(sh, ',');
+                                        if (q) {
+                                            size_t fl = (size_t)(q - sh);
+                                            char *fnn = (char *)malloc(fl + 1);
+                                            memcpy(fnn, sh, fl); fnn[fl] = 0;
+                                            feC = fnn;
+                                        }
+                                    }
+                                }
             if (em->m_n < 64) {
                 em->m_shape[em->m_n] = sn;
                 em->m_field[em->m_n] = pr->key;
                 em->m_fn[em->m_n] = feC;
                 em->m_node[em->m_n] = pr->value;
                 em->m_guarded[em->m_n] = 1; /* arrow lifted w/ has_X guards */
-                em->m_nparams[em->m_n] = pr->value->nparams;
-                CmcType mrt = fn_return_type(pr->value);
-                em->m_ret[em->m_n] = mrt == CT_VOID ? CT_INT : mrt;
+                                em->m_nparams[em->m_n] = pr->value->nparams;
+                                CmcType mrt = fn_return_type(pr->value);
+                                em->m_ret[em->m_n] = mrt == CT_VOID ? CT_INT : mrt;
                 em->m_n++;
             }
             /* write the method through the shape's dynamic setter: the field
@@ -2452,7 +2588,70 @@ EStr emit_call(Emit *em, CmcNode *n) {
         b_put(&b, ")");
         return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
     }
+    /* String.raw`a\nb${x}c` - tagged template. The cooked template (escapes
+     * decoded) is wrong for String.raw: the chunk text must stay exactly as
+     * written, so the raw chunks the parser kept are used instead. */
+    if (n->is_tagged && n->nargs == 1 && n->args[0] && n->args[0]->kind == N_TEMPLATE &&
+        callee && callee->kind == N_MEMBER && callee->obj && callee->obj->kind == N_IDENT &&
+        strcmp(callee->obj->name, "String") == 0 &&
+        callee->prop && callee->prop->kind == N_IDENT && strcmp(callee->prop->name, "raw") == 0) {
+        CmcNode *tpl = n->args[0];
+        Buf b; b_init(&b);
+        b_putf(&b, "mochi_str_raw(%d, (const char *[]){", tpl->nraw_quasis);
+        for (int i = 0; i < tpl->nraw_quasis; i++) {
+            if (i) b_put(&b, ", ");
+            c_lit(&b, tpl->raw_quasis[i]->str);
+        }
+        b_putf(&b, "}, %d, (mochi_val[]){", tpl->nexprs);
+        for (int i = 0; i < tpl->nexprs; i++) {
+            if (i) b_put(&b, ", ");
+            EStr e = emit_expr(em, tpl->exprs[i]);
+            Buf v; b_init(&v); co_box(&v, e);
+            b_put(&b, v.s); free(v.s);
+        }
+        b_put(&b, "})");
+        return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+    }
     if (n->is_new) return emit_new(em, n); /* `new Ctor(...)` */
+    /* `super(args)` in a derived constructor: the callee is the bare identifier
+     * `super`, not a member, so it never reached the super/n->prop lookup below
+     * and used to lower to `mochi_call(cmochi_undefined("super"), ...)` - a
+     * no-op that left every base field zeroed. Emit the base constructor as a
+     * direct call on this_, with each argument coerced to the base ctor's
+     * recorded parameter type. */
+    if (callee && callee->kind == N_IDENT && callee->name && !strcmp(callee->name, "super")) {
+        const char *base_cls = NULL;
+        if (em->cur_class && em->cur_class->obj && em->cur_class->obj->kind == N_IDENT)
+            base_cls = em->cur_class->obj->name;
+        if (!base_cls) {
+            CmcSym *ths0 = cmc_env_lookup(&em->env, "this");
+            for (int ci = 0; ci < em->cl_n && ths0 && ths0->struct_name; ci++)
+                if (em->cl_struct[ci] && strcmp(em->cl_struct[ci], ths0->struct_name) == 0) {
+                    base_cls = em->cl_base[ci]; break;
+                }
+        }
+        int done = 0;
+        for (int bi = 0; bi < em->cl_n && base_cls && !done; bi++) {
+            if (!em->cl_name[bi] || strcmp(em->cl_name[bi], base_cls) != 0) continue;
+            if (em->cl_ctor[bi] && em->cl_ctor[bi][0] && em->cl_struct[bi]) {
+                CmcSym *ths = cmc_env_lookup(&em->env, "this");
+                const char *thisc = (ths && ths->cname) ? ths->cname : "this_";
+                Buf b; b_init(&b);
+                b_putf(&b, "%s((struct %s *)%s", em->cl_ctor[bi], em->cl_struct[bi], thisc);
+                for (int i = 0; i < n->nargs; i++) {
+                    b_put(&b, ", ");
+                    EStr ae = emit_expr(em, n->args[i]);
+                    CmcType pt = (i < 8) ? em->cl_ctor_pt[bi][i] : CT_DOUBLE;
+                    if (pt == CT_STR) co_str(em, &b, ae);
+                    else if (pt == CT_MOCHI_VAL) { Buf v; b_init(&v); co_box(&v, ae); b_put(&b, v.s); free(v.s); }
+                    else co_num(em, &b, ae);
+                }
+                b_put(&b, ")");
+                done = 1;
+                return estr(b.s, CT_VOID, 0, 0, NULL);
+            }
+        }
+    }
     if (callee->kind == N_IDENT && callee->name && !strcmp(callee->name, "__asm__")) {
         Buf b; b_init(&b);
         b_put(&b, "__asm__ volatile(");
@@ -2536,7 +2735,7 @@ EStr emit_call(Emit *em, CmcNode *n) {
         } else if (strcmp(nm, "Number") == 0) { co_num(em, &b, args[0]); t = CT_DOUBLE; }
         else if (strcmp(nm, "String") == 0) { co_str(em, &b, args[0]); t = CT_STR; }
         else if (strcmp(nm, "Boolean") == 0) { co_bool(em, &b, args[0]); t = CT_BOOL; }
-        else if (strcmp(nm, "isNaN") == 0) { Buf c; b_init(&c); co_num(em, &c, args[0]); b_putf(&b, "isnan(%s)", c.s); free(c.s); t = CT_BOOL; }
+        else if (strcmp(nm, "isNaN") == 0) { Buf c; b_init(&c); co_num(em, &c, args[0]); b_putf(&b, "isnan((double)(%s))", c.s); free(c.s); t = CT_BOOL; }
         else if (strcmp(nm, "callOnce") == 0 && n->nargs >= 3 &&
                  n->args[0]->kind == N_STR && n->args[1]->kind == N_STR &&
                  n->args[2]->kind == N_STR) {
@@ -2748,8 +2947,37 @@ EStr emit_call(Emit *em, CmcNode *n) {
         return estr(b.s, t, 0, t == CT_STR ? 1 : 0, rsh);
     }
     if (callee->kind == N_MEMBER) {
-        CmcNode *m = callee;
-        const char *prop = (m->prop && m->prop->name) ? m->prop->name : "";
+            CmcNode *m = callee;
+            const char *prop = (m->prop && m->prop->name) ? m->prop->name : "";
+            /* Optional call `o.f?.()`: the callee may be absent at runtime, so the
+             * static shape fast-path below must NOT be used - it assumes the method
+             * exists and lowers to a direct call. Lower to a boxed dynamic invoke
+             * guarded on nullishness. The property read is duplicated (rather than
+             * stashed in a temp) because this must stay a single expression; the
+             * read is side-effect free, so evaluating it twice is harmless. */
+            if (n->optional) {
+                        /* The callee must be read through the emitter's own member lowering,
+                         * not the generic `mochi_val_get`: a boxed shape struct is t=5 and
+                         * `extra` is the LAST field of the generated struct, so the runtime
+                         * cannot find a property generically (its is_obj path does not
+                         * exist yet). The shape getter `Shape_get(o,"f")` does. */
+                        Buf sb; b_init(&sb); co_box(&sb, emit_expr(em, m->obj));   /* receiver */
+                        Buf cb; b_init(&cb); co_box(&cb, emit_expr(em, callee));   /* callee */
+                        Buf av; b_init(&av);
+                        b_putf(&av, "(mochi_val[%d]){", n->nargs);
+                        for (int i = 0; i < n->nargs; i++) {
+                            if (i) b_put(&av, ", ");
+                            Buf ab; b_init(&ab); co_box(&ab, emit_expr(em, n->args[i]));
+                            b_put(&av, ab.s); free(ab.s);
+                        }
+                        b_put(&av, "}");
+                        Buf b; b_init(&b);
+                        b_putf(&b, "(mochi_val_is_nullish(%s) ? mochi_undef()"
+                                   " : mochi_invoke(%s, %s, %d, %s))",
+                               cb.s, cb.s, sb.s, n->nargs, av.s);
+                        free(sb.s); free(cb.s); free(av.s);
+                        return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+                    }
         if (m->obj && m->obj->kind == N_IDENT && m->obj->name &&
                 strcmp(m->obj->name, "Date") == 0 && strcmp(prop, "now") == 0 &&
                 n->nargs == 0) {
@@ -2984,6 +3212,34 @@ EStr emit_call(Emit *em, CmcNode *n) {
             EStr elem = emit_member(em, m);
             return emit_stored_fn_call(em, n, elem);
         }
+        /* Number.* statics: the emitter has no Number module, so the receiver used
+         * to lower to `cmochi_undefined("Number")` and the call returned
+         * undefined. Lower the known statics directly. */
+        if (m->obj->kind == N_IDENT && strcmp(m->obj->name, "Number") == 0) {
+            EStr a0; Buf nb; b_init(&nb);
+            if (n->nargs > 0) { a0 = emit_expr(em, n->args[0]); co_num(em, &nb, a0); }
+            else { a0 = estr("0", CT_DOUBLE, 0, 0, NULL); b_put(&nb, "0"); }
+            Buf b; b_init(&b);
+            if (strcmp(prop, "isInteger") == 0) {
+                /* NOTE: the double cast is mandatory - this MinGW gcc traps
+                 * (SIGILL) on isnan() with an int-typed argument. */
+                b_putf(&b, "(!isnan((double)(%s)) && ((double)(%s)) == floor((double)(%s)))",
+                       nb.s, nb.s, nb.s);
+                free(nb.s);
+                return estr(b.s, CT_BOOL, 0, 0, NULL);
+            }
+            if (strcmp(prop, "isFinite") == 0) {
+                b_putf(&b, "(!isnan((double)(%s)) && isfinite((double)(%s)))", nb.s, nb.s);
+                free(nb.s);
+                return estr(b.s, CT_BOOL, 0, 0, NULL);
+            }
+            if (strcmp(prop, "isNaN") == 0) {
+                b_putf(&b, "isnan((double)(%s))", nb.s);
+                free(nb.s);
+                return estr(b.s, CT_BOOL, 0, 0, NULL);
+            }
+            free(nb.s);
+        }
         if (m->obj->kind == N_IDENT && strcmp(m->obj->name, "Math") == 0) {
             EStr *args = (EStr *)malloc(sizeof(EStr) * (n->nargs ? n->nargs : 1));
             for (int i = 0; i < n->nargs; i++) args[i] = emit_expr(em, n->args[i]);
@@ -3027,9 +3283,26 @@ EStr emit_call(Emit *em, CmcNode *n) {
             Buf pats, rb; b_init(&pats); b_init(&rb);
             co_str(em, &pats, pat);
             b_putf(&rb, "mochi_regex_match(%s, %s)", o.code, pats.s);
-            free(pats.s);
-            return estr(rb.s, CT_ARR, 0, 0, NULL);
-        }
+                        free(pats.s);
+                        return estr(rb.s, CT_ARR, 0, 0, NULL);
+                    }
+                    /* numeric receiver + Number.prototype.toFixed: a double has no struct
+                     * fields, so the member path cannot emit `x->toFixed`. Lower straight
+                     * to the C helper (no boxing, no dynamic dispatch). */
+                    if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                                && strcmp(prop, "toFixed") == 0) {
+                        Buf nb; b_init(&nb); co_num(em, &nb, o);
+                        Buf dg; b_init(&dg);
+                        if (n->nargs > 0) {
+                            EStr a = emit_expr(em, n->args[0]);
+                            Buf ab; b_init(&ab); co_num(em, &ab, a);
+                            b_put(&dg, ab.s); free(ab.s);
+                        } else b_put(&dg, "0");
+                        Buf b; b_init(&b);
+                        b_putf(&b, "mochi_num_fixed(%s, (int)(%s))", nb.s, dg.s);
+                        free(nb.s); free(dg.s);
+                        return estr(b.s, CT_STR, 0, 1, NULL);
+                    }
         if (o.type == CT_STR && n->nargs >= 2 && strcmp(prop, "replace") == 0) {
                     EStr pat = emit_expr(em, n->args[0]);
                     EStr rep = emit_expr(em, n->args[1]);
@@ -3360,7 +3633,24 @@ EStr emit_call(Emit *em, CmcNode *n) {
                 free(i.s);
                 t = CT_MOCHI_VAL;
             } else if (strcmp(prop, "flat") == 0) {
-                b_putf(&b, "mochi_array_flat(%s)", o.code);
+                /* JS Array.prototype.flat(depth): default 1, Infinity = flatten
+                 * completely. The runtime takes an explicit depth. */
+                int deep = 0;
+                                if (n->nargs > 0 && n->args[0]) {
+                                    CmcNode *d = n->args[0];
+                                    if (d->kind == N_IDENT && strcmp(d->name, "Infinity") == 0) deep = 1;
+                                    else if (d->kind == N_MEMBER && d->obj && d->obj->kind == N_IDENT &&
+                                             d->prop && d->prop->kind == N_IDENT &&
+                                             strcmp(d->obj->name, "Number") == 0 &&
+                                             (strcmp(d->prop->name, "POSITIVE_INFINITY") == 0 ||
+                                              strcmp(d->prop->name, "Infinity") == 0)) deep = 1;
+                                }
+                                if (deep) b_putf(&b, "mochi_array_flat_depth(%s, 1000)", o.code);
+                                else if (n->nargs > 0 && n->args[0]) {
+                                    EStr d = emit_expr(em, n->args[0]);
+                                    b_putf(&b, "mochi_array_flat_depth(%s, (int)(%s))", o.code, d.code);
+                                    free(d.code);
+                                } else b_putf(&b, "mochi_array_flat(%s)", o.code);
                 t = CT_ARR;
             } else if (strcmp(prop, "lastIndexOf") == 0) {
                 Buf v; b_init(&v); co_num(em, &v, args[0]);

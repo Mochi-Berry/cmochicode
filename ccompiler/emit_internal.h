@@ -47,7 +47,12 @@ typedef struct {
     char       lbl_end[16][48];
     int        lbl_loopd[16];
     int        lbl_d;
-    int        loop_d;
+        int        loop_d;
+        /* stack of enclosing `try{...}finally{F}` bodies: JS runs every finally on
+         * the way out, so a `return` (or a rethrow) inside the try must emit each
+         * of them — innermost first — before leaving the function */
+        CmcNode   *fin_stk[8];
+        int        fin_d;
     /* locals assigned inside a try/catch must be volatile: a longjmp makes
        any auto variable modified between setjmp and longjmp indeterminate */
     const char *vol_names[64]; int vol_n;
@@ -65,7 +70,12 @@ typedef struct {
     int        s_n;
     const char *this_name;
     const char *cl_name[32]; const char *cl_struct[32]; const char *cl_ctor[32];
-    const char *cl_base[32]; const char *cl_ctor_shape[32];
+        const char *cl_base[32]; const char *cl_ctor_shape[32];
+        /* inferred constructor parameter types per class: a derived ctor whose only
+         * use of a param is `super(param)` has no local evidence, so it inherits the
+         * base ctor's type for the same slot (otherwise it defaults to double and
+         * `new Dog("Rex")` fails to compile). */
+        CmcType cl_ctor_pt[32][8]; int cl_ctor_np[32];
     int         cl_n;
     const char *gen_values;
     const char *cstr_name[64]; const char *cstr_val[64]; int cstr_count[64]; int cstr_n;
@@ -81,9 +91,16 @@ typedef struct {
     /* by-reference capture cells: a `var` loop variable captured by a closure
      * is shared by all closures (JS `var` semantics), not snapshotted. */
     const char *ref_name[8];
-    const char *ref_cell[8];
-    int         ref_n;
-} Emit;
+        const char *ref_cell[8];
+        int         ref_n;
+        /* continue labels for labelled loops: C's `continue` only reaches the
+         * innermost loop, so an outer label needs a real jump target placed at
+         * the loop's update clause (see emit_for / N_CONTINUE). */
+        char             lbl_cont[16][48];
+        int              lbl_hascont[16];
+        const char      *cur_cont;   /* innermost loop's continue label, or NULL */
+            int              pending_lbl; /* label-stack index of the loop being emitted, -1 = none */
+        } Emit;
 
 /* prototypes (all functions share the Emit/Buf/EStr types) */
 void b_init(Buf *b);

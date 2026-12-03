@@ -697,7 +697,9 @@ static char *template_decode(CmcArena *a, const char *s, size_t n) {
 static CmcNode *parse_template(Parser *p, const char *raw, size_t len) {
     CmcNode *n = new_node(p, N_TEMPLATE);
     int qcap = 4, ecap = 4, qn = 0, en = 0;
+    int rcap = 4, rn = 0;
     CmcNode **quasis = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap);
+    CmcNode **raw_quasis = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * rcap);
     CmcNode **exprs = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * ecap);
     size_t i = 0, lit = 0;
     while (i < len) {
@@ -707,6 +709,17 @@ static CmcNode *parse_template(Parser *p, const char *raw, size_t len) {
             q->str = template_decode(p->arena, raw + lit, i - lit);
             if (qn == qcap) { qcap *= 2; CmcNode **nq = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap); memcpy(nq, quasis, qn * sizeof(CmcNode *)); quasis = nq; }
             quasis[qn++] = q;
+            /* the same chunk, but with escape sequences NOT decoded - this is
+             * what String.raw (and any tagged template) sees. */
+            {
+                size_t rlen = i - lit;
+                CmcNode *rq = new_node(p, N_STR);
+                char *rc = (char *)cmc_arena_alloc(p->arena, rlen + 1);
+                memcpy(rc, raw + lit, rlen); rc[rlen] = 0;
+                rq->str = rc; rq->str_len = (int)rlen;
+                if (rn == rcap) { rcap *= 2; CmcNode **nr = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * rcap); memcpy(nr, raw_quasis, rn * sizeof(CmcNode *)); raw_quasis = nr; }
+                raw_quasis[rn++] = rq;
+            }
             size_t j = i + 2; int depth = 1;
             while (j < len && depth > 0) {
                 if (raw[j] == '{') depth++;
@@ -722,7 +735,17 @@ static CmcNode *parse_template(Parser *p, const char *raw, size_t len) {
     q->str = template_decode(p->arena, raw + lit, len - lit);
     if (qn == qcap) { qcap *= 2; CmcNode **nq = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap); memcpy(nq, quasis, qn * sizeof(CmcNode *)); quasis = nq; }
     quasis[qn++] = q;
+    {
+        size_t rlen = len - lit;
+        CmcNode *rq = new_node(p, N_STR);
+        char *rc = (char *)cmc_arena_alloc(p->arena, rlen + 1);
+        memcpy(rc, raw + lit, rlen); rc[rlen] = 0;
+        rq->str = rc; rq->str_len = (int)rlen;
+        if (rn == rcap) { rcap *= 2; CmcNode **nr = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * rcap); memcpy(nr, raw_quasis, rn * sizeof(CmcNode *)); raw_quasis = nr; }
+        raw_quasis[rn++] = rq;
+    }
     n->quasis = quasis; n->nquasis = qn;
+    n->raw_quasis = raw_quasis; n->nraw_quasis = rn;
     n->exprs = exprs; n->nexprs = en;
     return n;
 }
@@ -738,7 +761,8 @@ static CmcNode *parse_binding_target(Parser *p) {
         int cap = 4, cnt = 0;
         CmcNode **elems = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
         while (!check(p, TK_RBRACKET)) {
-            if (check(p, TK_DOTDOTDOT)) { next(p); }
+            int rf = 0;
+            if (check(p, TK_DOTDOTDOT)) { next(p); rf = 1; }
             if (check(p, TK_COMMA)) {
                 next(p);
                 if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, elems, cnt * sizeof(CmcNode *)); elems = np; }
@@ -747,6 +771,7 @@ static CmcNode *parse_binding_target(Parser *p) {
             }
             CmcNode *el = parse_binding_target(p);
             if (accept(p, TK_EQ)) { CmcNode *def = new_node(p, N_ASSIGN); def->lhs = el; def->rhs = parse_expr(p, 2); el = def; }
+            if (rf && el) el->is_rest = 1;
             if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, elems, cnt * sizeof(CmcNode *)); elems = np; }
             elems[cnt++] = el;
             if (!accept(p, TK_COMMA)) break;
