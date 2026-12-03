@@ -106,7 +106,7 @@ int cmc_is_str_code(const char *s) {
 }
 void co_num(Emit *em, Buf *b, EStr e) {
     if (e.type == CT_MOCHI_VAL || cmc_is_val_code(e.code)) b_putf(b, "mochi_val_num(%s)", e.code);
-    else if (e.type == CT_STR || cmc_is_str_code(e.code)) b_putf(b, "atof(%s)", e.code);
+    else if (e.type == CT_STR || cmc_is_str_code(e.code)) b_putf(b, "mochi_str_to_num(%s)", e.code);  /* JS Number(str): "abc" => NaN, not atof's 0/"12ab"=>12 */
     else if (cmc_is_numeric(e.type)) b_put(b, e.code);
     else if (e.type == CT_UNDEF) b_put(b, "NAN");   /* Number(undefined) = NaN */
     else if (e.type == CT_NULL) b_put(b, "0");      /* Number(null) = 0 */
