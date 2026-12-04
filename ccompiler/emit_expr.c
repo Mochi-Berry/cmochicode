@@ -201,13 +201,27 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
             return estr(b.s, CT_INT, 0, 0, NULL);
         }
     if (o.type == CT_MOCHI_VAL) {
-        Buf b; b_init(&b);
-        Buf k; b_init(&k); c_lit(&k, prop);
-        b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
-        free(k.s);
-        return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
-    }
-    if (o.struct_name) {
+            Buf b; b_init(&b);
+            Buf k; b_init(&k); c_lit(&k, prop);
+            b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
+            free(k.s);
+            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+        }
+        /* A typed array/string read of any property other than `length` is a
+         * METHOD VALUE: `a.map` must box the method (typeof "function") and an
+         * unknown key must be undefined. Letting it fall through to the struct
+         * path silently folded the read to a number, so `a.nope === undefined`
+         * answered false and `a.map` threw "not a function". The boxed method is
+         * UNBOUND - `a.map.call(b, ...)` binds `this` at call time like JS. */
+        if ((o.type == CT_ARR || o.type == CT_STR) && strcmp(prop, "length") != 0) {
+            Buf b; b_init(&b);
+            if (o.type == CT_ARR)
+                b_putf(&b, "mochi_method_value(mochi_arr_box(%s), \"%s\")", o.code, prop);
+            else
+                b_putf(&b, "mochi_method_value(mochi_str(%s), \"%s\")", o.code, prop);
+            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+        }
+        if (o.struct_name) {
         for (int mi = 0; mi < em->m_n; mi++) {
             if (em->m_is_getter[mi] && strcmp(em->m_shape[mi], o.struct_name) == 0 &&
                 strcmp(em->m_field[mi], prop) == 0) {

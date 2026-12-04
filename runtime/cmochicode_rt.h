@@ -1744,21 +1744,15 @@ static const char *mochi_json_stringify(CmcModule *m) {
     snprintf(buf + off, 4096 - off, "}");
     return buf;
 }
+/* The log form of a raw array pointer: identical semantics to
+ * mochi_val_inspect on a boxed array — nested containers must recurse
+ * (node prints `[ [ 1, 2 ], [ 3 ] ]`, the old per-type switch printed `...`
+ * for any non-scalar element) and an empty array is `[]`, not `[  ]`.
+ * Delegating to mochi_val_inspect also means one renderer and the same
+ * rotating-buffer ownership, so several sibling prints can coexist. */
 static inline const char *mochi_array_inspect(mochi_array *a) {
-    static char b[4][4096]; static int bi = 0; bi = (bi + 1) & 3;
-    char *p = b[bi]; int off = 0;
-    off += snprintf(p + off, 4096 - off, "[ ");
-    for (int i = 0; i < a->len; i++) {
-        mochi_val v = a->items[i];
-        if (i) off += snprintf(p + off, 4096 - off, ", ");
-        if (v.t == 1) off += snprintf(p + off, 4096 - off, "'%s'", v.s);
-        else if (v.t == 0) off += snprintf(p + off, 4096 - off, "%s", mochi_fmt_num_js(v.n));
-        else if (v.t == 2) off += snprintf(p + off, 4096 - off, "%s", v.n ? "true" : "false");
-        else if (v.t == 3) off += snprintf(p + off, 4096 - off, "null");
-        else off += snprintf(p + off, 4096 - off, "...");
-    }
-    off += snprintf(p + off, 4096 - off, " ]");
-    return p;
+    mochi_val v; v.t = 4; v.n = 0; v.s = NULL; v.p = a;
+    return mochi_val_inspect(v);
 }
 
 /* ---------- string helpers (only when the program uses them) ---------- */
