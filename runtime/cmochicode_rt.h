@@ -1274,6 +1274,12 @@ static inline mochi_array *mochi_array_new(void) {
 static mochi_array *mochi_arr_or_empty(mochi_val v) {
     static mochi_array *empty = NULL;
     if (v.t == 4 && v.p) return (mochi_array *)v.p;
+    /* array-like module (e.g. a TemplateStringsArray): its "__items" backing
+     * array is the iteration/join source, same convention Array.from uses */
+    if (mochi_is_module(v)) {
+        mochi_val iv = mochi_module_get((CmcModule *)v.p, "__items");
+        if (iv.t == 4 && iv.p) return (mochi_array *)iv.p;
+    }
     if (!empty) empty = mochi_array_new();
     return empty;
 }
@@ -1565,6 +1571,25 @@ static mochi_val mochi_str_raw(int nq, const char *quasis[], int ns, mochi_val s
     }
     return mochi_str(mochi_map_strdup(buf));
 }
+/* A TemplateStringsArray for a generic tagged template: a boxed object whose
+ * "0..n-1" properties are the cooked chunks, whose `raw` is a boxed array of
+ * the raw (undecoded) chunks, and whose `length` is the chunk count — exactly
+ * what `tag\`a${x}b\`` passes as its first argument in JS. */
+static mochi_val mochi_template_strings(int nq, const char *cooked[], int nr, const char *raw[]) {
+    CmcModule *m = mochi_module_new();
+    for (int i = 0; i < nq; i++) {
+        char k[16]; snprintf(k, sizeof k, "%d", i);
+        mochi_module_set(m, k, mochi_str(cooked[i] ? cooked[i] : ""));
+    }
+    mochi_array *ra = mochi_array_new();
+    for (int i = 0; i < nr; i++) mochi_array_push(ra, mochi_str(raw[i] ? raw[i] : ""));
+    mochi_module_set(m, "raw", mochi_arr_box(ra));
+    mochi_array *items = mochi_array_new();
+    for (int i = 0; i < nq; i++) mochi_array_push(items, mochi_str(cooked[i] ? cooked[i] : ""));
+    mochi_module_set(m, "__items", mochi_arr_box(items));
+    mochi_module_set(m, "length", mochi_num((double)nq));
+    return mochi_obj_box(m);
+}
 static void mochi_flat_into(mochi_array *out, mochi_array *a, int depth) {
     for (int i = 0; i < a->len; i++) {
         if (a->items[i].t == 4 && a->items[i].p && depth > 0) {
@@ -1797,6 +1822,10 @@ static inline int mochi_val_length(mochi_val v) {
     if (v.t == 1 && v.s) return (int)strlen(v.s);
     if (mochi_is_module(v)) {
         CmcModule *m = (CmcModule *)v.p;
+        /* A module answers .length via its own length property when present
+         * (e.g. a TemplateStringsArray sets "length" to its chunk count). */
+        mochi_val lv = mochi_module_get(m, "length");
+        if (lv.t == 0) return (int)lv.n;
         mochi_val nv = mochi_module_get(m, "__name");
         const char *nm = nv.t == 1 ? nv.s : "";
         if (!strcmp(nm, "Set") || !strcmp(nm, "ArrayBuffer")) {
@@ -1873,7 +1902,11 @@ static inline mochi_val mochi_dyn_concat(mochi_val v, mochi_val other) {
 /* unbox a mochi_val for string-typed callback shims */
 static inline const char *mochi_str_or_empty(mochi_val v) {
     if (v.t == 1 && v.s) return v.s;
-    if (v.t == 3 || v.t == 6) return "";
+    /* JS string coercion of nullish is "null"/"undefined", not "" — a "" here
+     * silently dropped the segment in `"" + nullish` and in shim params that
+     * received fewer arguments than declared. */
+    if (v.t == 3) return "null";
+    if (v.t == 6) return "undefined";
     return mochi_val_str_js(v);
 }
 static inline const char *mochi_tolower(const char *s) {

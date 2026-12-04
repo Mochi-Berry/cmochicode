@@ -377,7 +377,7 @@ void emit_class(Emit *em, CmcNode *n) {
                         CmcType pt = (ci >= 0) ? em->cl_ctor_pt[ci][i] : CT_DOUBLE;
                         b_put(&sb, ", ");
                         if (pt == CT_STR)
-                            b_putf(&sb, "(argc > %d ? mochi_str_or_empty(argv[%d]) : \"\")", i, i);
+                            b_putf(&sb, "(argc > %d ? mochi_str_or_empty(argv[%d]) : \"undefined\")", i, i);
                         else if (pt == CT_OBJ)
                             b_putf(&sb, "(argc > %d && argv[%d].p ? (struct %s *)argv[%d].p : NULL)", i, i, sn, i);
                         else if (pt == CT_BOOL)
