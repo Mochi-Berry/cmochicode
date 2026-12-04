@@ -384,6 +384,7 @@ static int stmt_kills_lits(CmcNode *s) {
     case N_IF: case N_WHILE: case N_DOWHILE: case N_FOR: case N_FOROF:
     case N_FORIN: case N_SWITCH: case N_TRY:
     case N_DESTRUCT_OBJ: case N_DESTRUCT_ARR:
+    case N_LABELED:
         return 1;
     case N_EXPRSTMT: return contains_call(s->lhs);
     default: return 0;

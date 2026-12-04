@@ -174,7 +174,7 @@ static void emit_pass(Emit *em, CmcCtx *ctx, CmcNode *program) {
         if (ret == CT_VOID) ret = CT_INT;
         const char *jsname = fns[i]->name ? fns[i]->name : fns[i]->fname;
         CmcSym *s = cmc_env_decl(&em->env, jsname, ret, SYM_FUNC);
-        s->cname = fns[i]->fname;
+        s->cname = cmc_c_ident(fns[i]->fname);
         s->func_node = fns[i];
     }
 

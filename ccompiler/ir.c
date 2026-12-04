@@ -96,7 +96,7 @@ CmcSym *cmc_env_decl(CmcEnv *env, const char *name, CmcType type, CmcSymKind kin
         /* file-scope symbols get the collision-safe C name; a block-scope local
          * may legally shadow libc inside its own function, so it keeps the plain
          * JS name (which is also what every local lookup expects). */
-        sym->cname = (kind == SYM_GLOBAL) ? cmc_c_ident(name) : name;
+        sym->cname = (kind == SYM_GLOBAL || kind == SYM_FUNC) ? cmc_c_ident(name) : name;
     sym->type = type;
     sym->kind = kind;
     return sym;

@@ -661,6 +661,13 @@ static inline const char *mochi_val_str(mochi_val v);
 static inline const char *mochi_val_json(mochi_val v){
     if (v.t==5 && v.p && ((CmcModule *)v.p)->magic == CMC_MODULE_MAGIC)
         return mochi_json_stringify((CmcModule *)v.p);
+    if (v.t==5 && v.p) {
+        /* a boxed STATIC struct (object literal / spread merge): its fields
+         * live in a real struct, mirrored into an adapter by the emitter */
+        CmcModule *ad = mochi_obj_adapter(v.p, 0);
+        if (ad) return mochi_json_stringify(ad);
+        return "{}";
+    }
     if (v.t==1 && v.s && (v.s[0]=='{' || v.s[0]=='[')) return v.s;
     if (v.t==4 && v.p) return mochi_array_json((mochi_array *)v.p);
     if (v.t==1) {
@@ -1063,6 +1070,7 @@ static mochi_val mochi_new_error(mochi_val msgv) {
     mochi_val o = mochi_builtin_obj("Error");
     CmcModule *m = (CmcModule *)o.p;
     mochi_module_set(m, "message", msgv);
+    mochi_module_set(m, "name", mochi_str("Error"));
     return o;
 }
 static mochi_val mochi_new_fn_instance(mochi_val fn, int argc, mochi_val *argv) {
