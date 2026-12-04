@@ -161,6 +161,22 @@ static int mochi_map_has(mochi_map *m, const char *k) {
         if (strcmp(e->key, k) == 0) return 1;
     return 0;
 }
+/* Map.prototype.delete is a real removal: setting the key to undef would
+ * leave `has()` true. Unlink the entry (head/tail kept consistent). */
+static int mochi_map_remove(mochi_map *m, const char *k) {
+    if (!m || !k) return 0;
+    MochiMapEntry **pp = &m->head;
+    for (; *pp; pp = &(*pp)->next)
+        if (strcmp((*pp)->key, k) == 0) {
+            MochiMapEntry *e = *pp;
+            *pp = e->next;
+            if (m->tail == e) m->tail = NULL;
+            if (e->key) free((void *)e->key);
+            free(e);
+            return 1;
+        }
+    return 0;
+}
 static void mochi_map_set(mochi_map *m, const char *k, mochi_val v) {
     if (!k) return;
     for (MochiMapEntry *e = m->head; e; e = e->next)
@@ -319,7 +335,7 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
             if (!strcmp(k, "size")) return mochi_num(mochi_map_user_size(m->map));
             if (!strcmp(k, "delete") && argc >= 1) {
                 int was = mochi_map_has(m->map, mochi_val_str(argv[0]));
-                mochi_module_set(m, mochi_val_str(argv[0]), mochi_undef());
+                mochi_map_remove(m->map, mochi_val_str(argv[0]));
                 return mochi_bool(was);
             }
         }

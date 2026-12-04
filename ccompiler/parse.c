@@ -793,7 +793,8 @@ static CmcNode *parse_binding_target(Parser *p) {
         CmcNode **keys = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
         CmcNode **vals = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
         while (!check(p, TK_RBRACE)) {
-            if (check(p, TK_DOTDOTDOT)) { next(p); }
+            int is_rest = 0;
+            if (check(p, TK_DOTDOTDOT)) { next(p); is_rest = 1; }
             const char *key = NULL;
             if (check(p, TK_IDENT) || check(p, TK_STR)) {
                 key = cmc_arena_strndup(p->arena, p->cur.text.ptr, p->cur.text.len);
@@ -803,6 +804,10 @@ static CmcNode *parse_binding_target(Parser *p) {
             if (accept(p, TK_COLON)) val = parse_binding_target(p);
             else { val = new_node(p, N_IDENT); val->name = key; }
             if (accept(p, TK_EQ)) { CmcNode *def = new_node(p, N_ASSIGN); def->lhs = val; def->rhs = parse_expr(p, 2); val = def; }
+            /* `{a, ...rest}`: flag the rest binding so the emitter copies the
+             * remaining keys instead of reading a property literally named
+             * "rest" (which never exists on the source) */
+            if (is_rest && val) { if (val->kind == N_ASSIGN && val->lhs) val->lhs->is_rest = 1; else val->is_rest = 1; }
             if (cnt == cap) { cap *= 2; CmcNode **nk = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(nk, keys, cnt * sizeof(CmcNode *)); keys = nk; CmcNode **nv = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(nv, vals, cnt * sizeof(CmcNode *)); vals = nv; }
             keys[cnt] = new_node(p, N_STR); keys[cnt]->str = key ? key : "?";
             vals[cnt] = val;

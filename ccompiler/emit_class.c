@@ -368,23 +368,30 @@ void emit_class(Emit *em, CmcNode *n) {
 
 EStr emit_new(Emit *em, CmcNode *n) {
     const char *nm = (n->obj && n->obj->kind == N_IDENT) ? n->obj->name : "";
-    static const char *builtins[][2] = {
-        {"Map","map"},{"Set","set"},{"ArrayBuffer","arraybuffer"},
-        {"Uint8Array","uint8"},{"Proxy","proxy"},{"Error","error"},
-        {"Function","function"},{NULL,NULL}
-    };
-    for (int b = 0; builtins[b][0]; b++) {
-        if (strcmp(nm, builtins[b][0]) != 0) continue;
-        Buf call; b_init(&call);
-        b_putf(&call, "mochi_new_%s(", builtins[b][1]);
-        for (int k = 0; k < n->nargs; k++) {
-            if (k) b_put(&call, ", ");
-            EStr a = emit_expr(em, n->args[k]);
-            co_box(&call, a);
+    static const struct { const char *js, *fn; int nreq; } builtins[] = {
+            {"Map","map",0},{"Set","set",1},{"ArrayBuffer","arraybuffer",1},
+            {"Uint8Array","uint8",1},{"Proxy","proxy",2},{"Error","error",1},
+            {"Function","function",1},{NULL,NULL,0}
+        };
+        for (int b = 0; builtins[b].js; b++) {
+            if (strcmp(nm, builtins[b].js) != 0) continue;
+            Buf call; b_init(&call);
+            b_putf(&call, "mochi_new_%s(", builtins[b].fn);
+            int k = 0;
+            for (; k < n->nargs; k++) {
+                if (k) b_put(&call, ", ");
+                EStr a = emit_expr(em, n->args[k]);
+                co_box(&call, a);
+            }
+            /* the runtime helper expects its declared arity; pad missing args
+             * (e.g. `new Set()`) with mochi_undef() instead of a C arity error */
+            for (; k < builtins[b].nreq; k++) {
+                if (k) b_put(&call, ", ");
+                b_put(&call, "mochi_undef()");
+            }
+            b_put(&call, ")");
+            return estr(call.s, CT_MOCHI_VAL, 0, 0, NULL);
         }
-        b_put(&call, ")");
-        return estr(call.s, CT_MOCHI_VAL, 0, 0, NULL);
-    }
     int is_class = 0;
     for (int i = 0; i < em->cl_n; i++)
         if (!strcmp(em->cl_name[i], nm)) is_class = 1;

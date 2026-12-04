@@ -27,6 +27,7 @@ typedef struct {
     int       tmp, fnid;
     CmcNode  *cur_fn;
     CmcNode  *cur_class;
+    int       dry;      /* this is a discovery pass: no code survives */
     int       top_level;   /* emitting top-level statements into main() */
     const char *u_names[128];
     CmcType     u_types[128];
@@ -171,6 +172,9 @@ void uninit_collect(Emit *em, CmcNode *s);
 void uninit_resolve(Emit *em, CmcNode *s);
 void uninit_prepass(Emit *em, CmcNode *block);
 void emit_var_decl(Emit *em, CmcNode *n);
+/* bind a destructure pattern from an already-emitted source expression
+ * (used for var decls AND for function params with pattern destructuring) */
+void emit_destruct_from(Emit *em, CmcNode *pat, EStr src);
 void vol_pass(Emit *em, CmcNode *block);
 void emit_if(Emit *em, CmcNode *n);
 void emit_block(Emit *em, CmcNode *n);

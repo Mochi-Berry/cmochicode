@@ -497,7 +497,14 @@ static void prop_block(CmcNode **stmts, int n) {
                 s->lhs->lhs->kind == N_IDENT) {
                 CmcNode *a = s->lhs;
                 a->rhs = opt_expr(opt_propagate(a->rhs, lits, nl));
-                set_lit(&lits, &nl, &ncap, a->lhs->name, a->rhs);
+                /* Only a plain `x = v` makes v the new known value of x. A
+                 * compound `x += v` computes from x's CURRENT value, so the
+                 * result is unknown here: recording rhs would rewrite every
+                 * later read of x to the addend (`z += 1` -> reads as 1). */
+                if (a->op == TK_EQ)
+                    set_lit(&lits, &nl, &ncap, a->lhs->name, a->rhs);
+                else
+                    remove_lit(lits, &nl, a->lhs->name);
                 if (contains_call(a->rhs)) nl = 0;   /* the call may clobber all */
                 break;
             }

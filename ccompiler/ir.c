@@ -513,11 +513,11 @@ void cmc_record_param_shape(const char *fn, const char *param, const char *sname
         }
     if (g_param_shapes_n < 64) {
         g_param_shapes[g_param_shapes_n].fn = fn;
-        g_param_shapes[g_param_shapes_n].param = param;
-        g_param_shapes[g_param_shapes_n].sname = sname;
-        g_param_shapes[g_param_shapes_n].type = CT_OBJ;
-        g_param_shapes_n++;
-    }
+            g_param_shapes[g_param_shapes_n].param = param;
+            g_param_shapes[g_param_shapes_n].sname = sname;
+            g_param_shapes[g_param_shapes_n].type = CT_OBJ;
+            g_param_shapes_n++;
+        }
 }
 const char *cmc_param_shape(const char *fn, const char *param) {
     if (!fn || !param) return NULL;

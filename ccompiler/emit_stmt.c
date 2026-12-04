@@ -210,6 +210,87 @@ static EStr destruct_extract(Emit *em, EStr src, const char *key) {
     return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
 }
 
+/* Object rest element: `const {a, ...rest} = src` — `rest` is a NEW object
+ * holding every own key of src except the pattern's named keys. When src has
+ * a static struct shape, the rest is a real struct too (typedef + str/json/
+ * keys helpers are emitted by the shape flush); otherwise fall back to an
+ * empty dynamic object with a loud warning. */
+static void emit_obj_rest(Emit *em, CmcNode *pat, EStr src, CmcNode *id, int global_sym) {
+    CmcArena *ar = em->ctx->arena;
+    const char *excl[32]; int ne = 0;
+    for (int j = 0; j < pat->ndpat && ne < 32; j++) {
+        CmcNode *v = pat->dpat_vals[j];
+        if (v && v->kind == N_ASSIGN) v = v->lhs;
+        if (v && v->is_rest) continue;
+        if (pat->dpat_keys[j] && pat->dpat_keys[j]->str)
+            excl[ne++] = pat->dpat_keys[j]->str;
+    }
+    int is_static = (src.struct_name && strcmp(src.struct_name, "CmcModule") != 0);
+    CmcSym *s = cmc_env_lookup(&em->env, id->name);
+    if (!is_static) {
+        if (!s) e_linef(em, "mochi_val %s;", id->name);
+        cmc_env_decl(&em->env, id->name, CT_MOCHI_VAL, global_sym ? SYM_GLOBAL : SYM_LOCAL);
+        if (!em->dry)
+            fprintf(stderr, "cmochi:%d:%d: warning: object rest on a non-static source "
+                            "(rest bound to an empty object)\n", pat->line, pat->col);
+        e_linef(em, "%s = mochi_obj_box(mochi_module_new());", id->name);
+        return;
+    }
+    /* fabricate `{ f: <placeholder>, ... }` over src's remaining fields and let
+     * cmc_register_shape create the shape; placeholder kinds are chosen so the
+     * generated C field type matches the source field's type */
+    CmcNode *obj = (CmcNode *)cmc_arena_alloc(ar, sizeof(CmcNode));
+    memset(obj, 0, sizeof *obj);
+    obj->kind = N_OBJ; obj->line = pat->line; obj->col = pat->col;
+    CmcProp *props = (CmcProp *)cmc_arena_alloc(ar, sizeof(CmcProp) * 33);
+    int on = 0;
+    for (int f = 0; f < 64; f++) {
+        const char *fn = cmc_struct_field_name_n(src.struct_name, f);
+        if (!fn) break;
+        int skip = 0;
+        for (int e = 0; e < ne; e++) if (strcmp(excl[e], fn) == 0) { skip = 1; break; }
+        if (skip || on >= 32) continue;
+        CmcType k = cmc_struct_field_kind(src.struct_name, fn);
+        CmcNode *v = (CmcNode *)cmc_arena_alloc(ar, sizeof(CmcNode));
+        memset(v, 0, sizeof *v);
+        switch (k) {
+        case CT_STR:  v->kind = N_STR;  v->str = "s"; break;
+        case CT_BOOL: v->kind = N_BOOL; v->num = 0; break;
+        case CT_ARR:  v->kind = N_ARR;  break;
+        case CT_OBJ:  v->kind = N_NULL; break;   /* boxed at copy time */
+        case CT_MOCHI_VAL: case CT_UNKNOWN: v->kind = N_NULL; break;
+        default:      v->kind = N_NUM;  v->num = 0; break;
+        }
+        props[on].key = cmc_arena_strndup(ar, fn, strlen(fn));
+        props[on].value = v;
+        props[on].spread = 0;
+        on++;
+    }
+    obj->props = props; obj->nprops = on;
+        const char *sn = cmc_register_shape(ar, obj);
+        const char *ov = tmp_name(em, "__rest");
+        e_linef(em, "struct %s *%s = (struct %s *)CMC_ALLOC(sizeof(struct %s));", sn, ov, sn, sn);
+        if (cmc_dk_is(sn)) e_linef(em, "%s->extra = NULL;", ov);
+        for (int f = 0; f < on; f++) {
+            const char *fi = cmc_field_ident(props[f].key);
+            if (cmc_struct_field_kind(src.struct_name, props[f].key) == CT_OBJ)
+                e_linef(em, "%s->%s = mochi_obj_box(%s->%s);", ov, fi, src.code, fi);
+            else
+                e_linef(em, "%s->%s = %s->%s;", ov, fi, src.code, fi);
+        }
+        /* re-type the binding to the struct: a mochi_val binding would read
+         * `rest.b` through the dynamic adapter, which cannot see static fields */
+        if (global_sym) {
+            Buf db; b_init(&db);
+            b_putf(&db, "static struct %s *%s;\n", sn, cmc_c_ident(id->name));
+            b_put(&em->fn_extra, db.s);
+            free(db.s);
+        } else if (!s) e_linef(em, "struct %s *%s;", sn, id->name);
+        s = cmc_env_decl(&em->env, id->name, CT_OBJ, global_sym ? SYM_GLOBAL : SYM_LOCAL);
+        s->struct_name = sn; s->storage_type = CT_OBJ;
+        e_linef(em, "%s = %s;", id->name, ov);
+    }
+
 /* Recursive destructuring binding: emit statements that bind every identifier
  * leaf of `pat` from `src`. Nested object/array patterns recurse via a temp. */
 static void emit_destruct_pattern(Emit *em, CmcNode *pat, EStr src) {
@@ -220,6 +301,10 @@ static void emit_destruct_pattern(Emit *em, CmcNode *pat, EStr src) {
             CmcNode *dv = NULL;
             if (val && val->kind == N_ASSIGN) { dv = val->rhs; val = val->lhs; }
             if (!val) continue;
+            if (val->is_rest && val->kind == N_IDENT) {
+                emit_obj_rest(em, pat, src, val, 0);
+                continue;
+            }
             if (val->kind == N_IDENT) {
                 EStr ex = destruct_extract(em, src, key);
                 /* the decl pre-pass does not walk nested patterns, so declare
@@ -285,6 +370,12 @@ static void emit_destruct_pattern(Emit *em, CmcNode *pat, EStr src) {
             }
         }
     }
+}
+
+/* Public entry: bind every leaf of `pat` from an already-emitted `src`. */
+void emit_destruct_from(Emit *em, CmcNode *pat, EStr src) {
+    flush_pre(em);
+    emit_destruct_pattern(em, pat, src);
 }
 
 void emit_var_decl(Emit *em, CmcNode *n) {
@@ -376,7 +467,12 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                         CmcNode *val = target->dpat_vals[j];
                         CmcNode *dv = NULL;
                         if (val && val->kind == N_ASSIGN) { dv = val->rhs; val = val->lhs; }
-                        if (!val || val->kind != N_IDENT) continue;
+                        if (!val) continue;
+                        if (val->is_rest && val->kind == N_IDENT) {
+                            emit_obj_rest(em, target, src, val, 1);
+                            continue;
+                        }
+                        if (val->kind != N_IDENT) continue;
                         const char *key = target->dpat_keys[j]->str;
                         cmc_env_decl(&em->env, val->name, CT_MOCHI_VAL, SYM_GLOBAL);
                         if (src.struct_name && !strcmp(src.struct_name, "CmcModule")) {
@@ -456,7 +552,12 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                         const char *key = target->dpat_keys[j]->str;
                         CmcNode *val = target->dpat_vals[j];
                         if (val && val->kind == N_ASSIGN) val = val->lhs;
-                        if (!val || val->kind != N_IDENT) continue;
+                        if (!val) continue;
+                        if (val->is_rest && val->kind == N_IDENT) {
+                            emit_obj_rest(em, target, src, val, 0);
+                            continue;
+                        }
+                        if (val->kind != N_IDENT) continue;
                         cmc_env_decl(&em->env, val->name, CT_MOCHI_VAL, SYM_LOCAL);
                         e_linef(em, "mochi_val %s = mochi_module_get(%s, \"%s\");", val->name, src.code, key);
                     }
@@ -467,6 +568,10 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                     CmcNode *val = target->dpat_vals[j];
                     CmcNode *dv = NULL;
                     if (val->kind == N_ASSIGN) { dv = val->rhs; val = val->lhs; } /* default value */
+                    if (val->is_rest && val->kind == N_IDENT) {
+                        emit_obj_rest(em, target, src, val, 0);
+                        continue;
+                    }
                     if (val->kind != N_IDENT) continue;
                     const char *ft = sname ? cmc_struct_field_type(sname, key) : NULL;
                     int has_field = (ft != NULL);

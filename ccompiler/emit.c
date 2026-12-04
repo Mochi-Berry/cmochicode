@@ -39,12 +39,15 @@ static void decl_topvar_globals(Emit *em, CmcNode **body, int n) {
             if (!t) continue;
             if (t->kind == N_IDENT) decl_topvar_global(em, t->name, seen, &ns);
             else if (t->kind == N_DESTRUCT_OBJ) {
-                for (int k = 0; k < t->ndpat; k++) {
-                    CmcNode *v = t->dpat_vals[k];
-                    if (v && v->kind == N_ASSIGN) v = v->lhs;
-                    if (v && v->kind == N_IDENT) decl_topvar_global(em, v->name, seen, &ns);
-                }
-            } else if (t->kind == N_DESTRUCT_ARR) {
+                            for (int k = 0; k < t->ndpat; k++) {
+                                CmcNode *v = t->dpat_vals[k];
+                                if (v && v->kind == N_ASSIGN) v = v->lhs;
+                                /* rest bindings get a struct-typed declaration from
+                                 * emit_obj_rest when their source shape is known */
+                                if (v && v->is_rest) continue;
+                                if (v && v->kind == N_IDENT) decl_topvar_global(em, v->name, seen, &ns);
+                            }
+                        } else if (t->kind == N_DESTRUCT_ARR) {
                             for (int k = 0; k < t->nelems; k++) {
                                 CmcNode *v = t->elems[k];
                                 if (v && v->kind == N_ASSIGN) v = v->lhs;   /* `[a = 7]` default */
@@ -110,6 +113,7 @@ static void decl_topvar_names(Emit *em, CmcNode *nd) {
             for (int j = 0; j < target->ndpat; j++) {
                 CmcNode *v = target->dpat_vals[j];
                 if (v && v->kind == N_ASSIGN) v = v->lhs;
+                if (v && v->is_rest) continue;   /* emit_obj_rest owns the decl */
                 if (v && v->kind == N_IDENT && v->name) {
                     CmcSym *g = cmc_env_decl(&em->env, v->name, CT_MOCHI_VAL, SYM_GLOBAL);
                     g->storage_type = CT_MOCHI_VAL;
@@ -240,8 +244,9 @@ char *cmc_emit(CmcCtx *ctx, CmcNode *program) {
     /* pass 1 (dry): discovers shape type conflicts, widens fields, and
      * records call-site shapes for polymorphic object params. */
     Emit dry;
-    memset(&dry, 0, sizeof(dry));
-    dry.ctx = ctx;
+        memset(&dry, 0, sizeof(dry));
+        dry.dry = 1;
+        dry.ctx = ctx;
     cmc_env_init(&dry.env, ctx->arena);
     b_init(&dry.out);
     b_init(&dry.structs);
@@ -254,8 +259,9 @@ char *cmc_emit(CmcCtx *ctx, CmcNode *program) {
     /* pass 1b (dry again): the param shapes from pass 1 let function bodies
      * record the shapes they pass on (transitive object params). */
     Emit dry2;
-    memset(&dry2, 0, sizeof(dry2));
-    dry2.ctx = ctx;
+        memset(&dry2, 0, sizeof(dry2));
+        dry2.dry = 1;
+        dry2.ctx = ctx;
     cmc_env_init(&dry2.env, ctx->arena);
     b_init(&dry2.out);
     b_init(&dry2.structs);

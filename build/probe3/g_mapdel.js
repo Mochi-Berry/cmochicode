@@ -1,0 +1,13 @@
+const m = new Map();
+m.set("a", 1);
+m.set("b", 2);
+m.delete("a");
+console.log(m.size, m.has("a"), m.has("b"));
+const s = new Set();
+s.add(1);
+s.add(2);
+s.delete(1);
+console.log(s.size, s.has(1), s.has(2));
+const o = { x: 1 };
+delete o.x;
+console.log(Object.keys(o).length);
