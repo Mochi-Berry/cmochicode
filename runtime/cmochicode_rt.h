@@ -1034,6 +1034,80 @@ static inline const char *mochi_val_str(mochi_val v){
     if (v.t==6) return "undefined";
     return "";
 }
+
+/* ---------- console.log-style inspect (node's util.inspect form) ----------
+ * mochi_val_str is JS ToString (arrays WITHOUT brackets: `2,4,6`), which is
+ * right for `"" + arr` but wrong for console.log, where node prints
+ * `[ 2, 4, 6 ]`. This renders the log form: arrays bracket and nest
+ * recursively (node style, `[]` when empty), strings inside a container get
+ * single quotes, everything else falls back to ToString.
+ *
+ * A small ROTATING POOL of buffers instead of one shared buffer: printf
+ * evaluates all its arguments BEFORE writing, so sibling values in one print
+ * each need their own text - a single shared buffer made
+ * `console.log(a(), a(), a())` print the last value three times. Nested
+ * containers render into the NEXT slot and are copied back, so each caller
+ * keeps its own text alive. */
+#define CMC_INSPECT_SLOTS 16   /* > max nesting depth, so slots never wrap */
+#define CMC_INSPECT_SIZE  2048
+static char *cmc_inspect_pool[CMC_INSPECT_SLOTS];
+static size_t cmc_inspect_len[CMC_INSPECT_SLOTS];
+static int cmc_inspect_slot = 0;
+static void cmc_insp_put_at(int slot, const char *s) {
+    char *b = cmc_inspect_pool[slot];
+    if (!b) {
+        b = cmc_inspect_pool[slot] = (char *)malloc(CMC_INSPECT_SIZE);
+        if (!b) return;
+        cmc_inspect_len[slot] = 0;
+    }
+    size_t n = strlen(s);
+    if (n >= CMC_INSPECT_SIZE) n = CMC_INSPECT_SIZE - 1;   /* clamp, keep NUL */
+    if (cmc_inspect_len[slot] + n + 1 > CMC_INSPECT_SIZE)
+        n = CMC_INSPECT_SIZE - 1 - cmc_inspect_len[slot];
+    if (cmc_inspect_len[slot] < CMC_INSPECT_SIZE - 1) {
+        memcpy(b + cmc_inspect_len[slot], s, n);
+        cmc_inspect_len[slot] += n;
+        b[cmc_inspect_len[slot]] = 0;
+    }
+}
+/* render v into pool[slot]; nested containers use the NEXT slots and are
+ * copied back, so a caller may keep several sibling results alive at once */
+static void cmc_inspect_val_at(int slot, mochi_val v, int depth) {
+    if (v.t == 4 && v.p && depth < 10) {
+        mochi_array *a = (mochi_array *)v.p;
+        if (a->len == 0) { cmc_insp_put_at(slot, "[]"); return; }
+        cmc_insp_put_at(slot, "[ ");
+        for (size_t i = 0; i < a->len; i++) {
+            cmc_insp_put_at(slot, i ? ", " : "");
+            int sub = (slot + 1) % CMC_INSPECT_SLOTS;
+            cmc_inspect_len[sub] = 0;
+            cmc_inspect_val_at(sub, a->items[i], depth + 1);
+            cmc_insp_put_at(slot, cmc_inspect_pool[sub] ? cmc_inspect_pool[sub] : "");
+        }
+        cmc_insp_put_at(slot, " ]");
+        return;
+    }
+    if (v.t == 1 && depth > 0) {                 /* quoted inside a container */
+        cmc_insp_put_at(slot, "'");
+        cmc_insp_put_at(slot, v.s ? v.s : "");
+        cmc_insp_put_at(slot, "'");
+        return;
+    }
+    cmc_insp_put_at(slot, mochi_val_str(v));
+}
+static const char *mochi_val_inspect(mochi_val v) {
+    int slot = cmc_inspect_slot;                     /* rotate per call */
+    cmc_inspect_slot = (slot + 1) % CMC_INSPECT_SLOTS;
+    if (!cmc_inspect_pool[slot]) {
+        cmc_inspect_pool[slot] = (char *)malloc(CMC_INSPECT_SIZE);
+        if (!cmc_inspect_pool[slot]) return "";
+    }
+    cmc_inspect_len[slot] = 0;
+    cmc_insp_put_at(slot, "");
+    cmc_inspect_val_at(slot, v, 0);
+    cmc_inspect_pool[slot][cmc_inspect_len[slot]] = 0;
+    return cmc_inspect_pool[slot];
+}
 /* tiny expression evaluator used by eval() and dynamically built Function() */
 static void cmc_ev_ws(const char **p) {
     while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;

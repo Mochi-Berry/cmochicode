@@ -232,9 +232,9 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
                 else if (ev.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, ev.code); }
                 else if (ev.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", ev.code); farg_push(fargs, t); free(t); }
                 else if (ev.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, ev.code); }
-                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_str(%s)", ev.code); farg_push(fargs, t); free(t); }
-                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", ev.code); farg_push(fargs, t); free(t); }
-                else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, ev); farg_push(fargs, s.s); free(s.s); }
+                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_inspect(%s)", ev.code); farg_push(fargs, t); free(t); }
+                                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", ev.code); farg_push(fargs, t); free(t); }
+                                else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, ev); farg_push(fargs, s.s); free(s.s); }
             }
         }
         return;
@@ -244,8 +244,8 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
     else if (e.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", e.code); farg_push(fargs, t); free(t); }
     else if (e.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, e.code); }
     else if (e.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", e.code); farg_push(fargs, t); free(t); }
-    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_str(%s)", e.code); farg_push(fargs, t); free(t); }
-    else if (e.type == CT_NULL) { b_put(fmt, "null"); }
+    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_inspect(%s)", e.code); farg_push(fargs, t); free(t); }
+        else if (e.type == CT_NULL) { b_put(fmt, "null"); }
     else if (e.type == CT_UNDEF) { b_put(fmt, "undefined"); }
     else if (e.type == CT_ARR) {
         b_put(fmt, "%s");
