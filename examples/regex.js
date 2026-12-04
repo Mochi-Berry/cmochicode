@@ -18,3 +18,7 @@ console.log("cls-digits", /^[0-9]+$/.test("90210"));
 var mixed = /^[a-f0-9x-]+$/;
 console.log("cls-mixed-hex", mixed.test("dead-beef-42"));
 console.log("cls-mixed-bad", mixed.test("deadgolf"));
+/* alternation inside a group (the one top-level | is not supported) */
+console.log("alt-basic", /(a|b)+/.test("abba"));
+console.log("alt-nomatch", /(a|b)+/.test("xyz"));
+console.log("alt-word", /^(cat|dog)s?$/.test("cats"));

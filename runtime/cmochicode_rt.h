@@ -2271,7 +2271,20 @@ static mochi_val mochi_str_m_to_string(int argc, mochi_val *argv, void *env) {
 #define CMC_RE_MAX_GROUPS 10
 typedef struct { int start[CMC_RE_MAX_GROUPS]; int end[CMC_RE_MAX_GROUPS]; } CmcReCaps;
 static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int si,
-                            CmcReCaps *caps, int ngroups);
+                            CmcReCaps *caps, int ngroups, int stop);
+/* first depth-0 '|' in [pi, limit): groups nest, bracket classes mask it */
+static int cmc_re_alt_end(const char *p, int pi, int limit) {
+    int depth = 0, br = 0;
+    for (int i = pi; i < limit; i++) {
+        char c = p[i];
+        if (br) { if (c == ']') br = 0; continue; }
+        if (c == '[') { br = 1; continue; }
+        if (c == '(') { depth++; continue; }
+        if (c == ')') { if (depth == 0) return -1; depth--; continue; }
+        if (c == '|' && depth == 0) return i;
+    }
+    return -1;
+}
 static int cmc_re_find_close(const char *p, int pi, int len) {
     int depth = 0;
     for (int i = pi; i < len; i++) {
@@ -2347,11 +2360,21 @@ static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int
         int close = cmc_re_find_close(p, pi, plen);
         if (close < 0) return -1;
         int g = cmc_re_group_index(p, pi);
-        int os = caps->start[g], oe = caps->end[g];
-        caps->start[g] = si;
-        int e = cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
-        if (e >= 0) { caps->end[g] = e; *next = close + 1; return e; }
-        caps->start[g] = os; caps->end[g] = oe;
+        /* try each top-level alternative of the body: branch [bstart, bend)
+         * where bend is the next depth-0 '|' or close. First matching branch
+         * wins; on failure the caps are restored and the next branch tried. */
+        int bstart = pi + 1;
+        for (;;) {
+            int alt = cmc_re_alt_end(p, bstart, close);
+            int bend = (alt < 0) ? close : alt;
+            int os = caps->start[g], oe = caps->end[g];
+            caps->start[g] = si;
+            int e = cmc_re_seq_match(s, slen, p, bstart, si, caps, ngroups, bend);
+            if (e >= 0) { caps->end[g] = e; *next = close + 1; return e; }
+            caps->start[g] = os; caps->end[g] = oe;
+            if (alt < 0) break;
+            bstart = alt + 1;  /* skip the '|' */
+        }
         return -1;
     }
     if (si >= slen) return -1;
@@ -2364,36 +2387,36 @@ static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int
     return s[si] == p[pi] ? si + 1 : -1;
 }
 static int cmc_re_reps(const char *s, int slen, const char *p, int pi, int plen, int si,
-                       CmcReCaps *caps, int ngroups, int atom_end, int left, int need) {
+                       CmcReCaps *caps, int ngroups, int atom_end, int left, int need, int stop) {
     if (left == 0) {
         if (need > 0) return -1;
-        return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups);
+        return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups, stop);
     }
     int nx = pi;
     CmcReCaps save = *caps;
     int e = cmc_re_atom_match(s, slen, p, pi, plen, si, caps, ngroups, &nx);
     if (e >= 0 && e != si) {
         int r = cmc_re_reps(s, slen, p, pi, plen, e, caps, ngroups,
-                           atom_end, left - 1, need - 1);
+                           atom_end, left - 1, need - 1, stop);
         if (r >= 0) return r;
     }
     *caps = save;
-    if (need <= 0) return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups);
+    if (need <= 0) return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups, stop);
     return -1;
 }
 static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int si,
-                            CmcReCaps *caps, int ngroups) {
+                            CmcReCaps *caps, int ngroups, int stop) {
     int plen = (int)strlen(p);
-    if (pi >= plen) return si;
-    if (p[pi] == ')') return si;
+    if (pi >= stop) return si;
+    if (p[pi] == ')' || p[pi] == '|') return si;
     /* anchors: ^ matches only at the string start, $ only at the end */
     if (p[pi] == '^') {
         if (si != 0) return -1;
-        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
+        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups, stop);
     }
     if (p[pi] == '$') {
         if (si != slen) return -1;
-        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
+        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups, stop);
     }
     /* a bracket expression consumes one character; it is a normal atom so the
      * quantifier machinery below applies to it too ([a-z]+, [0-9]*, ...). */
@@ -2409,14 +2432,14 @@ static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int 
     } else if (p[pi] == '\\' && pi + 1 < plen) atom_end = pi + 2;
     else atom_end = pi + 1;
     char q = 0;
-    if (atom_end < plen && (p[atom_end] == '+' || p[atom_end] == '*' || p[atom_end] == '?'))
+    if (atom_end < stop && (p[atom_end] == '+' || p[atom_end] == '*' || p[atom_end] == '?'))
         q = p[atom_end++];
     int need = q == '+' ? 1 : 0;
     int left = q == '?' ? 1 : slen - si;
     if (!q) { need = 1; left = 1; }
     if (left > slen - si) left = slen - si;
     if (left < need) return -1;
-    return cmc_re_reps(s, slen, p, pi, plen, si, caps, ngroups, atom_end, left, need);
+    return cmc_re_reps(s, slen, p, pi, plen, si, caps, ngroups, atom_end, left, need, stop);
 }
 static int cmc_re_first(const char *s, const char *pat, int from, int *ms, int *me,
                         CmcReCaps *caps, int *ngroups) {
@@ -2426,7 +2449,7 @@ static int cmc_re_first(const char *s, const char *pat, int from, int *ms, int *
     if (*ngroups > CMC_RE_MAX_GROUPS) *ngroups = CMC_RE_MAX_GROUPS;
     for (int st = from; st <= slen; st++) {
         for (int g = 0; g < CMC_RE_MAX_GROUPS; g++) { caps->start[g] = -1; caps->end[g] = -1; }
-        int en = cmc_re_seq_match(s, slen, pat, 0, st, caps, *ngroups);
+        int en = cmc_re_seq_match(s, slen, pat, 0, st, caps, *ngroups, plen);
         if (en >= 0) { *ms = st; *me = en; return 1; }
     }
     return 0;
