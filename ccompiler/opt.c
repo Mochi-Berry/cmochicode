@@ -167,6 +167,26 @@ static int fold_bin(const Cc *a, const Cc *b, int op, CmcArena *ar, Cc *out) {
      * is a BigInt, BigInt + Number throws, `1n === 1` is false while `1n == 1`
      * is true), and `Cc::num` is not set for a bigint, so folding on it would
      * read garbage. Only `??` is safe (a bigint is never nullish). */
+    /* BigInt semantics differ from Number in every operator (BigInt + BigInt
+     * is a BigInt, BigInt + Number throws, `1n === 1` is false while `1n == 1`
+     * is true), and `Cc::num` is not set for a bigint, so folding on it would
+     * read garbage. Only `??` is safe (a bigint is never nullish).
+     * Both-operands-bigint arithmetic IS foldable: the result is again a
+     * bigint, and for values that fit int64 native C wrapping matches node's
+     * mod-2^64 semantics (division truncates, mod keeps sign). */
+    if (a->kind == N_BIGINT && b->kind == N_BIGINT) {
+        if (op == TK_PLUS || op == TK_MINUS || op == TK_STAR) {
+            /* __int128 keeps the intermediate exact so we can fold values
+             * that overflow int64 without triggering UB in the fold. */
+            __int128 ra = (__int128)a->bigint;
+            __int128 rb = (__int128)b->bigint;
+            __int128 r = op == TK_PLUS ? ra + rb : (op == TK_MINUS ? ra - rb : ra * rb);
+            out->kind = N_BIGINT; out->bigint = (long long)r; return 1;
+        }
+        if (op == TK_SLASH) { if (b->bigint == 0) return 0; /* 1n/0n throws */ out->kind = N_BIGINT; out->bigint = a->bigint / b->bigint; return 1; }
+        if (op == TK_PERCENT) { if (b->bigint == 0) return 0; out->kind = N_BIGINT; out->bigint = a->bigint % b->bigint; return 1; }
+        return 0;
+    }
     if ((a->kind == N_BIGINT || b->kind == N_BIGINT) && op != TK_NULLISH) return 0;
     if (op == TK_PLUS && ka == 1 && kb == 1) {
         const char *sa = a->str ? a->str : "", *sb = b->str ? b->str : "";

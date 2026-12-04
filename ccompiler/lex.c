@@ -273,11 +273,27 @@ static CmcToken lex_next_raw(CmcLexer *lx) {
     /* numbers */
     if (is_digit(c) || (c == '.' && is_digit(peek2(lx)))) {
         int is_bigint = 0;
+int radix = 10;
+        const char *pre = NULL; /* non-null for 0x/0b/0o: prefix stripped before parsing */
         if (c == '0' && (peek2(lx) == 'x' || peek2(lx) == 'X')) {
+            radix = 16; pre = "0x";
             advance(lx); advance(lx);
-            while (is_ident_char(peek(lx))) advance(lx);
+            while (is_ident_char(peek(lx)) || peek(lx) == '_') advance(lx);
+        } else if (c == '0' && (peek2(lx) == 'b' || peek2(lx) == 'B')) {
+            /* strtoll(base=0) knows only 0x, so binary/octal carry the base
+             * in a local and parse with it below (the scan still takes ident
+             * chars + `_`, both legal inside a radix literal). */
+            radix = 2; pre = "0b";
+            advance(lx); advance(lx);
+            while (is_ident_char(peek(lx)) || peek(lx) == '_') advance(lx);
+        } else if (c == '0' && (peek2(lx) == 'o' || peek2(lx) == 'O')) {
+            radix = 8; pre = "0o";
+            advance(lx); advance(lx);
+            while (is_ident_char(peek(lx)) || peek(lx) == '_') advance(lx);
         } else {
-            while (is_digit(peek(lx)) || peek(lx) == '_') advance(lx); /* separators */
+            /* decimal (017 included: it parses as decimal here, which matches
+             * strict-mode JS; the legacy octal interpretation is not supported) */
+            while (is_digit(peek(lx)) || peek(lx) == '_') advance(lx);
             if (peek(lx) == '.' && is_digit(peek2(lx))) {
                 advance(lx);
                 while (is_digit(peek(lx)) || peek(lx) == '_') advance(lx);
@@ -296,14 +312,16 @@ static CmcToken lex_next_raw(CmcLexer *lx) {
         for (size_t k = start; k < lx->pos; k++) if (lx->src[k] != '_') tmp[w++] = lx->src[k];
         tmp[w] = 0;
         CmcToken t = tok(is_bigint ? TK_BIGINT : TK_NUM, lx, start, line, col);
+        const char *digits = tmp;
+        if (pre && tmp[0] == '0' && (tmp[1] | 0x20) == pre[1]) digits = tmp + 2;
         if (is_bigint) {
-            char *endp = NULL;
-            t.bigint = strtoll(tmp, &endp, 0);
-            if (endp && *endp == 'n') *endp = 0;
-            /* recompute without trailing n */
-            t.bigint = strtoll(tmp, NULL, 0);
+            t.bigint = strtoll(digits, NULL, radix);
+        } else if (radix == 16) {
+            t.num = (double)strtoll(digits, NULL, 16);
+        } else if (radix == 2 || radix == 8) {
+            t.num = (double)strtoll(digits, NULL, radix);
         } else {
-            t.num = strtod(tmp, NULL);
+            t.num = strtod(digits, NULL);
         }
         return t;
     }

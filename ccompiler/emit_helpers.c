@@ -228,7 +228,12 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
             }
             if (i < node->nexprs) {
                 EStr ev = emit_expr(em, node->exprs[i]);
-                if (ev.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, ev.code); }
+                if (node->exprs[i] && node->exprs[i]->kind == N_BIGINT) {
+                    /* a bare bigint literal (or folded bigint arithmetic) prints
+                     * with node's `n` suffix: 10n, not 10 */
+                    b_put(fmt, "%lldn"); farg_push(fargs, ev.code);
+                }
+                else if (ev.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, ev.code); }
                 else if (ev.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, ev.code); }
                 else if (ev.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", ev.code); farg_push(fargs, t); free(t); }
                 else if (ev.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, ev.code); }
@@ -239,7 +244,12 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
         }
         return;
     }
-    if (e.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, e.code); }
+    if (node && node->kind == N_BIGINT) {
+        /* a bigint literal (or folded bigint arithmetic) prints with node's
+         * `n` suffix: `console.log(10n)` -> 10n, not 10 */
+        b_put(fmt, "%lldn"); farg_push(fargs, e.code);
+    }
+    else if (e.type == CT_INT) { b_put(fmt, "%d"); farg_push(fargs, e.code); }
     else if (e.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, e.code); }
     else if (e.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", e.code); farg_push(fargs, t); free(t); }
     else if (e.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, e.code); }
