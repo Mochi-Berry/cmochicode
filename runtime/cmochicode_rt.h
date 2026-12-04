@@ -811,6 +811,16 @@ static void mochi_val_set(mochi_val v, const char *k, mochi_val x) {
             if (a && idx >= 0 && idx < a->len) { a->items[idx] = mochi_num(mochi_val_num(x)); return; }
         }
         mochi_module_set(m, k, x);
+        return;
+    }
+    /* a statically-shaped object boxed as mochi_val: its dynamic properties
+     * live in the per-pointer adapter (mochi_val_get's symmetric branch), so a
+     * dynamic write `this.a = v` lands there too. Without this the setter of an
+     * accessor property wrote into a stale CmcModule* and the field never
+     * changed. */
+    if (v.t == 5 && v.p && !mochi_is_fn(v)) {
+        CmcModule *ad = mochi_obj_adapter(v.p, 1);
+        if (ad) { mochi_module_set(ad, k, x); return; }
     }
 }
 static mochi_val mochi_val_call_method(mochi_val v, const char *k, int argc, mochi_val *argv) {

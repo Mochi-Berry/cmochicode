@@ -401,6 +401,14 @@ void cmc_emit_json_helper(Emit *em, const char *sn) {
     }
     if (cmc_dk_is(sn)) {
         b_put(&g, "    for (MochiMapEntry *e = o->extra ? o->extra->head : NULL; e; e = e->next) {\n");
+        b_put(&g, "        if (e->key && e->key[0] == '#') { /* internal: accessor slots */\n");
+        b_put(&g, "            if (strncmp(e->key, \"#get:\", 5) == 0) {\n");
+        b_put(&g, "                mochi_val __gv = mochi_invoke(e->val, mochi_obj_box((void *)o), 0, NULL);\n");
+        b_put(&g, "                if (!first) off += snprintf(buf + off, sizeof buf - off, \",\"); first = 0;\n");
+        b_put(&g, "                off += snprintf(buf + off, sizeof buf - off, \"%s:%s\", mochi_val_json(mochi_str(e->key + 5)), mochi_val_json(__gv));\n");
+        b_put(&g, "            }\n");
+        b_put(&g, "            continue;\n");
+        b_put(&g, "        }\n");
         b_put(&g, "        if (!first) off += snprintf(buf + off, sizeof buf - off, \",\"); first = 0;\n");
         b_put(&g, "        off += snprintf(buf + off, sizeof buf - off, \"%s:%s\", mochi_val_json(mochi_str(e->key)), mochi_val_json(e->val));\n");
         b_put(&g, "    }\n");
@@ -428,8 +436,9 @@ void ensure_keys_helpers(Emit *em, const char *sn) {
         b_putf(&g, "    mochi_array_push(k, mochi_str(\"%s\"));\n", fn);
     }
     if (cmc_dk_is(sn))
-        b_put(&g, "    for (MochiMapEntry *e = o->extra ? o->extra->head : NULL; e; e = e->next)\n"
-                  "        mochi_array_push(k, mochi_str(e->key));\n");
+            b_put(&g, "    for (MochiMapEntry *e = o->extra ? o->extra->head : NULL; e; e = e->next)\n"
+                      "        if (e->key && e->key[0] == '#') { if (strncmp(e->key, \"#get:\", 5) == 0) mochi_array_push(k, mochi_str(e->key + 5)); }\n"
+                      "        else mochi_array_push(k, mochi_str(e->key));\n");
     b_put(&g, "    return k;\n}\n\n");
     /* membership test: `key in obj` */
     b_putf(&g, "static int %s_has(const struct %s *o, const char *k) {\n", sn, sn);
@@ -441,7 +450,9 @@ void ensure_keys_helpers(Emit *em, const char *sn) {
         else
             b_putf(&g, "    if (!strcmp(k, \"%s\")) return 1;\n", fn);
     }
-    if (cmc_dk_is(sn)) b_put(&g, "    if (o->extra) return mochi_map_has(o->extra, k);\n");
+    if (cmc_dk_is(sn)) {
+        b_put(&g, "    if (o->extra) { char __hk[512]; snprintf(__hk, sizeof __hk, \"#get:%s\", k); if (mochi_map_has(o->extra, __hk)) return 1; return mochi_map_has(o->extra, k); }\n");
+    }
     b_put(&g, "    return 0;\n}\n\n");
     /* values in key order: Object.values(obj) */
     b_putf(&g, "static mochi_array *%s_values(const struct %s *o) {\n", sn, sn);
@@ -456,7 +467,8 @@ void ensure_keys_helpers(Emit *em, const char *sn) {
     }
     if (cmc_dk_is(sn))
         b_put(&g, "    for (MochiMapEntry *e = o->extra ? o->extra->head : NULL; e; e = e->next)\n"
-                  "        mochi_array_push(v, e->val);\n");
+                  "        if (e->key && e->key[0] == '#') { if (strncmp(e->key, \"#get:\", 5) == 0) mochi_array_push(v, mochi_invoke(e->val, mochi_obj_box((void *)o), 0, NULL)); }\n"
+                  "        else mochi_array_push(v, e->val);\n");
     b_put(&g, "    return v;\n}\n\n");
     /* [key, value] pairs: Object.entries(obj) */
     b_putf(&g, "static mochi_array *%s_entries(const struct %s *o) {\n", sn, sn);
@@ -471,10 +483,14 @@ void ensure_keys_helpers(Emit *em, const char *sn) {
         free(bx); free(rhs.s);
     }
     if (cmc_dk_is(sn))
-        b_put(&g, "    for (MochiMapEntry *m = o->extra ? o->extra->head : NULL; m; m = m->next) {\n"
-                  "        mochi_array *pair = mochi_array_new();\n"
-                  "        mochi_array_push(pair, mochi_str(m->key)); mochi_array_push(pair, m->val);\n"
-                  "        mochi_array_push(e, mochi_arr_box(pair)); }\n");
+            b_put(&g, "    for (MochiMapEntry *m = o->extra ? o->extra->head : NULL; m; m = m->next) {\n"
+                      "        if (m->key && m->key[0] == '#') { if (strncmp(m->key, \"#get:\", 5) != 0) continue;\n"
+                      "            mochi_array *pair = mochi_array_new();\n"
+                      "            mochi_array_push(pair, mochi_str(m->key + 5)); mochi_array_push(pair, mochi_invoke(m->val, mochi_obj_box((void *)o), 0, NULL));\n"
+                      "            mochi_array_push(e, mochi_arr_box(pair)); continue; }\n"
+                      "        mochi_array *pair = mochi_array_new();\n"
+                      "        mochi_array_push(pair, mochi_str(m->key)); mochi_array_push(pair, m->val);\n"
+                      "        mochi_array_push(e, mochi_arr_box(pair)); }\n");
     b_put(&g, "    return e;\n}\n\n");
     b_put(&em->fn_extra, g.s);
     free(g.s);
@@ -505,6 +521,7 @@ void ensure_dk_helpers(Emit *em, const char *sn) {
         b_putf(&g, "    if (!strcmp(k, \"%s\")) return %s;\n", fn, bx);
         free(bx); free(rhs.s);
     }
+    b_put(&g, "    if (o->extra) { char __gk[512]; snprintf(__gk, sizeof __gk, \"#get:%s\", k); mochi_val __gf = mochi_map_get(o->extra, __gk); if (!mochi_val_is_nullish(__gf)) return mochi_invoke(__gf, mochi_obj_box((void *)o), 0, NULL); }\n");
     b_put(&g, "    if (o->extra) return mochi_map_get(o->extra, k);\n");
     b_put(&g, "    return mochi_undef();\n}\n");
     b_putf(&g, "static void %s_set(struct %s *o, const char *k, mochi_val v) {\n", sn, sn);
@@ -520,10 +537,11 @@ void ensure_dk_helpers(Emit *em, const char *sn) {
         const char *fn = cmc_struct_field_name_n(sn, f);
         if (!fn) break;
         const char *ub = dk_unbox(cmc_struct_field_kind(sn, fn));
-        b_putf(&g, "    if (!strcmp(k, \"%s\")) { o->%s = %s; return; }\n", fn, fn, ub);
+        b_putf(&g, "    if (!strcmp(k, \"%s\")) { o->%s = %s; mochi_obj_adapter_set((void *)o, \"%s\", v); return; }\n", fn, fn, ub, fn);
     }
-    b_put(&g, "    if (!o->extra) o->extra = mochi_map_new();\n");
-    b_put(&g, "    mochi_map_set(o->extra, k, v);\n}\n\n");
+    b_put(&g, "    if (o->extra) { char __sk[512]; snprintf(__sk, sizeof __sk, \"#set:%s\", k); mochi_val __sf = mochi_map_get(o->extra, __sk); if (!mochi_val_is_nullish(__sf)) { mochi_invoke(__sf, mochi_obj_box((void *)o), 1, &v); return; } }\n");
+        b_put(&g, "    if (!o->extra) o->extra = mochi_map_new();\n");
+        b_put(&g, "    mochi_map_set(o->extra, k, v); mochi_obj_adapter_set((void *)o, k, v);\n}\n\n");
     b_put(&em->fn_extra, g.s);
     free(g.s);
 }
@@ -3345,12 +3363,13 @@ EStr emit_call(Emit *em, CmcNode *n) {
                                         }
                                     }
                                 }
-                                /* Object.defineProperty(o, key, {value: v}) — data
-                                 * descriptor on a statically-shaped object. The shape's
-                                 * generated _set helper writes the key into the overflow
-                                 * map (visible to %s_get reads and the JSON formatter),
-                                 * matching JS for data descriptors. Accessor descriptors
-                                 * ({get}) are not lowered here — still a DIFF. */
+                                /* Object.defineProperty(o, key, desc) — data or
+                                 * accessor descriptor on a statically-shaped
+                                 * object. Data descriptors write into the
+                                 * overflow map via the shape's _set helper;
+                                 * accessor descriptors stash the getter/setter
+                                 * under "#get:key"/"#set:key" so the _get/_set
+                                 * helpers can invoke them with `this` bound. */
                                 if (m->obj && m->obj->kind == N_IDENT && m->obj->name &&
                                     !strcmp(m->obj->name, "Object") && !strcmp(prop, "defineProperty") &&
                                     n->nargs == 3) {
@@ -3359,16 +3378,41 @@ EStr emit_call(Emit *em, CmcNode *n) {
                                     if (key && desc && desc->kind == N_OBJ) {
                                         EStr tgt = emit_expr(em, n->args[0]);
                                         if (tgt.type == CT_OBJ && tgt.struct_name) {
+                                            CmcNode *datav = NULL, *getv = NULL, *setv = NULL;
                                             for (int pi = 0; pi < desc->nprops; pi++) {
                                                 if (!desc->props[pi].key || desc->props[pi].spread) continue;
-                                                if (strcmp(desc->props[pi].key, "value") != 0) continue;
-                                                EStr v = emit_expr(em, desc->props[pi].value);
+                                                if (!strcmp(desc->props[pi].key, "value")) datav = desc->props[pi].value;
+                                                else if (!strcmp(desc->props[pi].key, "get")) getv = desc->props[pi].value;
+                                                else if (!strcmp(desc->props[pi].key, "set")) setv = desc->props[pi].value;
+                                            }
+                                            ensure_dk_helpers(em, tgt.struct_name);
+                                            if (datav) {
+                                                EStr v = emit_expr(em, datav);
                                                 Buf b; b_init(&b);
                                                 char *bv = dk_box(v.type, v.code);
-                                                ensure_dk_helpers(em, tgt.struct_name);
                                                 b_putf(&b, "(%s_set(%s, \"%s\", %s), mochi_obj_box(%s))",
                                                        tgt.struct_name, tgt.code, key, bv, tgt.code);
                                                 free(bv);
+                                                return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+                                            }
+                                            if (getv || setv) {
+                                                Buf b; b_init(&b);
+                                                b_put(&b, "(");
+                                                if (getv) {
+                                                    EStr g = emit_expr(em, getv);
+                                                    char *gb = dk_box(g.type, g.code);
+                                                    b_putf(&b, "%s_set(%s, \"#get:%s\", %s), ",
+                                                           tgt.struct_name, tgt.code, key, gb);
+                                                    free(gb);
+                                                }
+                                                if (setv) {
+                                                    EStr s2 = emit_expr(em, setv);
+                                                    char *sb = dk_box(s2.type, s2.code);
+                                                    b_putf(&b, "%s_set(%s, \"#set:%s\", %s), ",
+                                                           tgt.struct_name, tgt.code, key, sb);
+                                                    free(sb);
+                                                }
+                                                b_putf(&b, "mochi_obj_box(%s))", tgt.code);
                                                 return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
                                             }
                                         }
