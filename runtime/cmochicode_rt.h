@@ -2317,12 +2317,38 @@ static mochi_val mochi_str_m_to_string(int argc, mochi_val *argv, void *env) {
      return mochi_undef();
  }
 /* ---------- small backtracking regex engine (ES subset) ----------
- * Supports literals, ., \d \w \s, groups and + * ? quantifiers. */
+ * Supports literals, ., \d \w \s, (group|alternation), + * ? quantifiers.
+ * The matcher is a continuation-passing backtracker: seq/reps/atom each take
+ * the failure-continuation invariant by returning 0 on failure, and a group's
+ * alternatives are driven BY THE CONTINUATION, not by "first branch whose body
+ * matched" — so (ab|a)b on "ab" can backtrack from the ab branch into the a
+ * branch when the trailing b would otherwise fail. */
 #define CMC_RE_MAX_GROUPS 10
 typedef struct { int start[CMC_RE_MAX_GROUPS]; int end[CMC_RE_MAX_GROUPS]; } CmcReCaps;
-static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int si,
-                            CmcReCaps *caps, int ngroups, int stop);
-/* first depth-0 '|' in [pi, limit): groups nest, bracket classes mask it */
+typedef struct {
+    const char *s; int slen, plen;
+    const char *p;
+    int ngroups;
+} CmcReEnv;
+/* continuation: 1 = match succeeded, 0 = fail (unwind to try alternatives) */
+typedef int (*CmcReCont)(const CmcReEnv *env, int si, CmcReCaps *caps, void *ctx);
+typedef struct {
+    int pi, atom_end, start_si, left, need, stop;
+    CmcReCont cont; void *ctx;
+    CmcReCaps save;
+} CmcReReps;
+typedef struct {
+    int g, close;
+    CmcReCont cont; void *ctx;
+    CmcReCaps save;
+} CmcReGroup;
+static int cmc_re_seq2(const CmcReEnv *env, int pi, int si, CmcReCaps *caps, int stop,
+                       CmcReCont cont, void *ctx);
+static int cmc_re_reps2(const CmcReEnv *env, int pi, int si, CmcReCaps *caps,
+                        int atom_end, int left, int need, int stop,
+                        CmcReCont cont, void *ctx);
+static int cmc_re_atom2(const CmcReEnv *env, int pi, int si, CmcReCaps *caps, int stop,
+                        CmcReCont cont, void *ctx);
 static int cmc_re_alt_end(const char *p, int pi, int limit) {
     int depth = 0, br = 0;
     for (int i = pi; i < limit; i++) {
@@ -2396,88 +2422,117 @@ static int cmc_re_class_match(char c, char k) {
     if (k == 's') return c == ' ' || c == '\t' || c == '\r' || c == '\n';
     return c == k;
 }
-static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int plen,
-                             int si, CmcReCaps *caps, int ngroups, int *next) {
-    (void)ngroups;
-    *next = pi + 1;
+/* continuation after one successful atom iteration inside a quantifier:
+ * try more reps first, else hand the atom back and continue past it */
+static int cmc_re_after_atom(const CmcReEnv *env, int si, CmcReCaps *caps, void *vctx) {
+    CmcReReps *rc = (CmcReReps *)vctx;
+    if (si != rc->start_si) {
+        if (cmc_re_reps2(env, rc->pi, si, caps, rc->atom_end, rc->left - 1,
+                         rc->need - 1, rc->stop, rc->cont, rc->ctx))
+            return 1;
+    }
+    *caps = rc->save;                    /* give this atom back */
+    if (rc->need <= 0)
+        return cmc_re_seq2(env, rc->atom_end, rc->start_si, caps, rc->stop,
+                           rc->cont, rc->ctx);
+    return 0;
+}
+static int cmc_re_reps2(const CmcReEnv *env, int pi, int si, CmcReCaps *caps,
+                        int atom_end, int left, int need, int stop,
+                        CmcReCont cont, void *ctx) {
+    if (left == 0) {
+        if (need > 0) return 0;
+        return cmc_re_seq2(env, atom_end, si, caps, stop, cont, ctx);
+    }
+    CmcReReps rc;
+    rc.pi = pi; rc.atom_end = atom_end; rc.start_si = si;
+    rc.left = left; rc.need = need; rc.stop = stop;
+    rc.cont = cont; rc.ctx = ctx;
+    rc.save = *caps;
+    if (cmc_re_atom2(env, pi, si, caps, stop, cmc_re_after_atom, &rc))
+        return 1;
+    /* the atom cannot match at si: the quantifier stops with whatever it has
+     * already matched, and the rest of the pattern runs from si (this is the
+     * same "fewer reps" fall-through the pre-CPS matcher had) */
+    *caps = rc.save;
+    if (need <= 0)
+        return cmc_re_seq2(env, atom_end, si, caps, stop, cont, ctx);
+    return 0;
+}
+/* continuation after a group branch body matched: close the group capture,
+ * then run the continuation the group's caller supplied */
+static int cmc_re_group_done(const CmcReEnv *env, int si, CmcReCaps *caps, void *vctx) {
+    CmcReGroup *gc = (CmcReGroup *)vctx;
+    if (gc->g >= 0) caps->end[gc->g] = si;
+    return gc->cont(env, si, caps, gc->ctx);
+}
+static int cmc_re_atom2(const CmcReEnv *env, int pi, int si, CmcReCaps *caps, int stop,
+                        CmcReCont cont, void *ctx) {
+    const char *s = env->s, *p = env->p;
+    int slen = env->slen, plen = env->plen;
     if (p[pi] == '[') {
         int close = cmc_re_find_bracket(p, pi, plen);
-        if (close < 0 || si >= slen) return -1;
-        *next = close + 1;
-        return cmc_re_bracket_match(s[si], p, pi + 1, close) ? si + 1 : -1;
+        if (close < 0 || si >= slen) return 0;
+        if (!cmc_re_bracket_match(s[si], p, pi + 1, close)) return 0;
+        return cont(env, si + 1, caps, ctx);
     }
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
-        if (close < 0) return -1;
+        if (close < 0) return 0;
         int g = cmc_re_group_index(p, pi);
+        if (g >= CMC_RE_MAX_GROUPS) g = -1;   /* beyond the cap: uncaptured */
         /* try each top-level alternative of the body: branch [bstart, bend)
-         * where bend is the next depth-0 '|' or close. First matching branch
-         * wins; on failure the caps are restored and the next branch tried. */
+         * where bend is the next depth-0 '|' or close. The caller's cont runs
+         * INSIDE the branch attempt, so a branch is only accepted when the
+         * rest of the pattern also matches; otherwise caps are restored and
+         * the next branch is tried. */
         int bstart = pi + 1;
         for (;;) {
             int alt = cmc_re_alt_end(p, bstart, close);
             int bend = (alt < 0) ? close : alt;
-            int os = caps->start[g], oe = caps->end[g];
-            caps->start[g] = si;
-            int e = cmc_re_seq_match(s, slen, p, bstart, si, caps, ngroups, bend);
-            if (e >= 0) { caps->end[g] = e; *next = close + 1; return e; }
-            caps->start[g] = os; caps->end[g] = oe;
-            if (alt < 0) break;
+            CmcReGroup gc;
+            CmcReCaps save = *caps;
+            gc.g = g; gc.close = close; gc.cont = cont; gc.ctx = ctx;
+            gc.save = save;
+            if (g >= 0) caps->start[g] = si;
+            if (cmc_re_seq2(env, bstart, si, caps, bend, cmc_re_group_done, &gc))
+                return 1;
+            *caps = save;         /* branch (and its tail) failed as a whole */
+            if (alt < 0) return 0;
             bstart = alt + 1;  /* skip the '|' */
         }
-        return -1;
     }
-    if (si >= slen) return -1;
-    if (p[pi] == '\\' && pi + 1 < plen) {
-        *next = pi + 2;
-        return cmc_re_class_match(s[si], p[pi + 1]) ? si + 1 : -1;
-    }
-    if (p[pi] == '.') { *next = pi + 1; return si + 1; }
-    *next = pi + 1;
-    return s[si] == p[pi] ? si + 1 : -1;
+    if (si >= slen) return 0;
+    if (p[pi] == '\\' && pi + 1 < plen)
+        return cmc_re_class_match(s[si], p[pi + 1]) ? cont(env, si + 1, caps, ctx) : 0;
+    if (p[pi] == '.') return cont(env, si + 1, caps, ctx);
+    return s[si] == p[pi] ? cont(env, si + 1, caps, ctx) : 0;
 }
-static int cmc_re_reps(const char *s, int slen, const char *p, int pi, int plen, int si,
-                       CmcReCaps *caps, int ngroups, int atom_end, int left, int need, int stop) {
-    if (left == 0) {
-        if (need > 0) return -1;
-        return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups, stop);
-    }
-    int nx = pi;
-    CmcReCaps save = *caps;
-    int e = cmc_re_atom_match(s, slen, p, pi, plen, si, caps, ngroups, &nx);
-    if (e >= 0 && e != si) {
-        int r = cmc_re_reps(s, slen, p, pi, plen, e, caps, ngroups,
-                           atom_end, left - 1, need - 1, stop);
-        if (r >= 0) return r;
-    }
-    *caps = save;
-    if (need <= 0) return cmc_re_seq_match(s, slen, p, atom_end, si, caps, ngroups, stop);
-    return -1;
-}
-static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int si,
-                            CmcReCaps *caps, int ngroups, int stop) {
-    int plen = (int)strlen(p);
-    if (pi >= stop) return si;
-    if (p[pi] == ')' || p[pi] == '|') return si;
+static int cmc_re_seq2(const CmcReEnv *env, int pi, int si, CmcReCaps *caps, int stop,
+                       CmcReCont cont, void *ctx) {
+    const char *p = env->p;
+    int plen = env->plen;
+    if (pi >= stop) return cont(env, si, caps, ctx);
+    if (p[pi] == ')' || p[pi] == '|') return cont(env, si, caps, ctx);
     /* anchors: ^ matches only at the string start, $ only at the end */
     if (p[pi] == '^') {
-        if (si != 0) return -1;
-        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups, stop);
+        if (si != 0) return 0;
+        return cmc_re_seq2(env, pi + 1, si, caps, stop, cont, ctx);
     }
     if (p[pi] == '$') {
-        if (si != slen) return -1;
-        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups, stop);
+        if (si != env->slen) return 0;
+        return cmc_re_seq2(env, pi + 1, si, caps, stop, cont, ctx);
     }
     /* a bracket expression consumes one character; it is a normal atom so the
      * quantifier machinery below applies to it too ([a-z]+, [0-9]*, ...). */
     int atom_end;
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
-        if (close < 0) return -1;
+        if (close < 0) return 0;
         atom_end = close + 1;
     } else if (p[pi] == '[') {
         int close = cmc_re_find_bracket(p, pi, plen);
-        if (close < 0) return -1;
+        if (close < 0) return 0;
         atom_end = close + 1;
     } else if (p[pi] == '\\' && pi + 1 < plen) atom_end = pi + 2;
     else atom_end = pi + 1;
@@ -2485,11 +2540,16 @@ static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int 
     if (atom_end < stop && (p[atom_end] == '+' || p[atom_end] == '*' || p[atom_end] == '?'))
         q = p[atom_end++];
     int need = q == '+' ? 1 : 0;
-    int left = q == '?' ? 1 : slen - si;
+    int left = q == '?' ? 1 : (env->slen - si);
     if (!q) { need = 1; left = 1; }
-    if (left > slen - si) left = slen - si;
-    if (left < need) return -1;
-    return cmc_re_reps(s, slen, p, pi, plen, si, caps, ngroups, atom_end, left, need, stop);
+    if (left > env->slen - si) left = env->slen - si;
+    if (left < need) return 0;
+    return cmc_re_reps2(env, pi, si, caps, atom_end, left, need, stop, cont, ctx);
+}
+static int cmc_re_top_cont(const CmcReEnv *env, int si, CmcReCaps *caps, void *ctx) {
+    (void)env; (void)caps;
+    *(int *)ctx = si;
+    return 1;
 }
 static int cmc_re_first(const char *s, const char *pat, int from, int *ms, int *me,
                         CmcReCaps *caps, int *ngroups) {
@@ -2497,10 +2557,14 @@ static int cmc_re_first(const char *s, const char *pat, int from, int *ms, int *
     *ngroups = 0;
     for (int i = 0; i < plen; i++) if (pat[i] == '(') (*ngroups)++;
     if (*ngroups > CMC_RE_MAX_GROUPS) *ngroups = CMC_RE_MAX_GROUPS;
+    CmcReEnv env; env.s = s; env.slen = slen; env.p = pat; env.plen = plen;
+    env.ngroups = *ngroups;
     for (int st = from; st <= slen; st++) {
         for (int g = 0; g < CMC_RE_MAX_GROUPS; g++) { caps->start[g] = -1; caps->end[g] = -1; }
-        int en = cmc_re_seq_match(s, slen, pat, 0, st, caps, *ngroups, plen);
-        if (en >= 0) { *ms = st; *me = en; return 1; }
+        int endpos = -1;
+        if (cmc_re_seq2(&env, 0, st, caps, plen, cmc_re_top_cont, &endpos)) {
+            *ms = st; *me = endpos; return 1;
+        }
     }
     return 0;
 }
