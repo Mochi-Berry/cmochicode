@@ -1336,7 +1336,24 @@ static mochi_val mochi_builtin_obj(const char *name) {
     mochi_module_set(m, "__name", mochi_str(name));
     return mochi_obj_box(m);
 }
-static mochi_val mochi_new_map(void) { return mochi_builtin_obj("Map"); }
+static mochi_val mochi_new_map(mochi_val init) {
+    mochi_val o = mochi_builtin_obj("Map");
+    CmcModule *m = (CmcModule *)o.p;
+    /* new Map([[k,v], ...]) — seed from an array of pairs; non-pair elements
+     * are skipped (JS would throw, but silent-skip matches this runtime's
+     * tolerant posture elsewhere) */
+    if (init.t == 4 && init.p) {
+        mochi_array *a = (mochi_array *)init.p;
+        for (int i = 0; i < a->len; i++) {
+            mochi_val pair = a->items[i];
+            if (pair.t != 4 || !pair.p) continue;
+            mochi_array *pr = (mochi_array *)pair.p;
+            if (pr->len < 2) continue;
+            mochi_module_set(m, mochi_val_str(pr->items[0]), pr->items[1]);
+        }
+    }
+    return o;
+}
 static mochi_val mochi_new_set(mochi_val init) {
     mochi_val o = mochi_builtin_obj("Set");
     CmcModule *m = (CmcModule *)o.p;
@@ -1345,8 +1362,7 @@ static mochi_val mochi_new_set(mochi_val init) {
     for (int i = 0; i < src->len; i++) {
         int dup = 0;
         for (int j = 0; j < a->len; j++)
-            if (a->items[j].t == src->items[i].t &&
-                mochi_val_num(a->items[j]) == mochi_val_num(src->items[i])) { dup = 1; break; }
+            if (mochi_val_strict_eq(a->items[j], src->items[i])) { dup = 1; break; }
         if (!dup) mochi_array_push(a, src->items[i]);
     }
     mochi_module_set(m, "__items", mochi_arr_box(a));
@@ -1354,6 +1370,7 @@ static mochi_val mochi_new_set(mochi_val init) {
 }
 static mochi_val mochi_new_arraybuffer(mochi_val nv) {
     int n = (int)mochi_val_num(nv);
+    if (!(n > 0)) n = 0;   /* NaN / negative -> 0 */
     mochi_val o = mochi_builtin_obj("ArrayBuffer");
     CmcModule *m = (CmcModule *)o.p;
     mochi_array *a = mochi_array_new();

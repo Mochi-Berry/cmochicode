@@ -409,12 +409,21 @@ EStr emit_new(Emit *em, CmcNode *n) {
     };
     for (int b = 0; builtins[b][0]; b++) {
         if (strcmp(nm, builtins[b][0]) != 0) continue;
+        /* Map/Set/ArrayBuffer/Uint8Array/Error take exactly one optional
+         * argument in the runtime; an omitted argument must still be passed
+         * (mochi_undef()), and extra ones are ignored — matching JS. */
+        int fixed_one = strcmp(nm, "Proxy") && strcmp(nm, "Function");
         Buf call; b_init(&call);
         b_putf(&call, "mochi_new_%s(", builtins[b][1]);
-        for (int k = 0; k < n->nargs; k++) {
-            if (k) b_put(&call, ", ");
-            EStr a = emit_expr(em, n->args[k]);
-            co_box(&call, a);
+        if (fixed_one) {
+            if (n->nargs > 0) { EStr a = emit_expr(em, n->args[0]); co_box(&call, a); }
+            else b_put(&call, "mochi_undef()");
+        } else {
+            for (int k = 0; k < n->nargs; k++) {
+                if (k) b_put(&call, ", ");
+                EStr a = emit_expr(em, n->args[k]);
+                co_box(&call, a);
+            }
         }
         b_put(&call, ")");
         return estr(call.s, CT_MOCHI_VAL, 0, 0, NULL);
