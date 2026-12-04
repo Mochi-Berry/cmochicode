@@ -302,7 +302,11 @@ static inline const char *mochi_val_typeof(mochi_val v);
 static inline mochi_val mochi_bool(int b);
 static inline mochi_val mochi_obj_box(void *o);
 static mochi_val mochi_builtin_obj(const char *name);
+static mochi_val mochi_type_error(const char *msg);
+static mochi_val mochi_throw_typeerror(const char *msg);
+static mochi_val mochi_ctor_named(const char *name);
 static mochi_val mochi_val_get(mochi_val v, const char *k);
+static mochi_val mochi_val_get_or_undef(mochi_val v, const char *k);
 static mochi_val mochi_num_tofixed_shim(int argc, mochi_val *argv, void *env);
 static mochi_val mochi_num_tostring_shim(int argc, mochi_val *argv, void *env);
 static int      mochi_regex_test(mochi_val re, const char *s);
@@ -464,6 +468,13 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
 }
 static mochi_val mochi_val_get(mochi_val v, const char *k) {
     if (!k) return mochi_undef();
+    if (v.t == 3 || v.t == 6) {   /* null / undefined: property read throws TypeError */
+        char buf[192];
+        snprintf(buf, sizeof buf, "Cannot read properties of %s (reading '%s')",
+                 v.t == 3 ? "null" : "undefined", k ? k : "?");
+        mochi_throw_value(mochi_type_error(buf));
+        return mochi_undef(); /* unreachable: throw longjmps or exit()s */
+    }
     if (mochi_is_fn(v)) {
         mochi_fnrec *f = (mochi_fnrec *)v.p;
         if (!f->props) f->props = mochi_map_new();
@@ -535,8 +546,21 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
     }
     return mochi_undef();
 }
+/* Non-throwing twin of mochi_val_get: used by optional chaining (a?.b),
+ * where a nullish receiver must yield undefined, never a TypeError. */
+static mochi_val mochi_val_get_or_undef(mochi_val v, const char *k) {
+    if (v.t == 3 || v.t == 6) return mochi_undef();
+    return mochi_val_get(v, k);
+}
 static void mochi_val_set(mochi_val v, const char *k, mochi_val x) {
     if (!k) return;
+    if (v.t == 3 || v.t == 6) {   /* null / undefined: property write throws TypeError */
+        char buf[192];
+        snprintf(buf, sizeof buf, "Cannot set properties of %s (setting '%s')",
+                 v.t == 3 ? "null" : "undefined", k ? k : "?");
+        mochi_throw_value(mochi_type_error(buf));
+        return;
+    }
     if (mochi_is_fn(v)) {
         mochi_fnrec *f = (mochi_fnrec *)v.p;
         if (!f->props) f->props = mochi_map_new();
@@ -1076,7 +1100,30 @@ static mochi_val mochi_new_error(mochi_val msgv) {
     CmcModule *m = (CmcModule *)o.p;
     mochi_module_set(m, "message", msgv);
     mochi_module_set(m, "name", mochi_str("Error"));
+    mochi_module_set(m, "constructor", mochi_ctor_named("Error"));
+
     return o;
+}
+static mochi_val mochi_ctor_named(const char *name) {
+    mochi_val o = mochi_builtin_obj(name);
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_module_set(m, "name", mochi_str(name));
+    return o;
+}
+static mochi_val mochi_type_error(const char *msg) {
+    mochi_val o = mochi_builtin_obj("TypeError");
+    CmcModule *m = (CmcModule *)o.p;
+    mochi_module_set(m, "message", mochi_str(msg));
+    mochi_module_set(m, "name", mochi_str("TypeError"));
+    mochi_module_set(m, "constructor", mochi_ctor_named("TypeError"));
+    return o;
+}
+/* Throws a TypeError object (mochi_last_thrown_value carries name/message,
+ * catch (e) sees e.name === "TypeError"). Never returns: mochi_throw_value
+ * longjmps into the innermost try frame, or prints + exit(1). */
+static mochi_val mochi_throw_typeerror(const char *msg) {
+    mochi_throw_value(mochi_type_error(msg));
+    return mochi_undef();
 }
 static mochi_val mochi_new_fn_instance(mochi_val fn, int argc, mochi_val *argv) {
     mochi_val o = mochi_builtin_obj("Object");

@@ -143,6 +143,34 @@ EStr emit_ident(Emit *em, CmcNode *n) {
     }
 }
 
+/* null/undefined receiver: reading/writing a property throws a TypeError
+ * (JS semantics). Returns a mochi_val expression that throws; valid for
+ * both value and statement position. `optional` yields undefined instead. */
+static EStr nullish_guard(Emit *em, EStr o, const char *propname, int is_set) {
+    const char *what = o.type == CT_NULL ? "null" : "undefined";
+    char msg[192];
+    if (propname) {
+        char safe[64]; int j = 0;
+        for (const char *p = propname; *p && j < 60; p++) {
+            int ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                     (*p >= '0' && *p <= '9') || *p == '_' || *p == '$';
+            safe[j++] = ok ? *p : '?';
+        }
+        safe[j] = 0;
+        snprintf(msg, sizeof msg, "Cannot %s properties of %s (%s '%s')",
+                 is_set ? "set" : "read", what, is_set ? "setting" : "reading", safe);
+    } else {
+        snprintf(msg, sizeof msg, "Cannot %s properties of %s", is_set ? "set" : "read", what);
+    }
+    char buf[256];
+    snprintf(buf, sizeof buf, "mochi_throw_typeerror(\"%s\")", msg);
+    return estr(cmc_arena_strndup(em->ctx->arena, buf, strlen(buf)),
+                CT_MOCHI_VAL, 0, 0, NULL);
+}
+static int is_nullish_type(CmcType t) {
+    return t == CT_NULL || t == CT_UNDEF || t == CT_VOID;
+}
+
 void ensure_dk_helpers(Emit *em, const char *sn);
 const char *fn_return_shape(Emit *em, CmcNode *fn);
 void cmc_emit_str_helper(Emit *em, const char *sn);
@@ -152,6 +180,12 @@ static int capt_is_ref(Emit *em, const char *name);
 static const char *capt_lvalue(Emit *em, const char *name);
 static int fn_uses_arguments(CmcNode *n);
 EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, int optional) {
+    if (is_nullish_type(o.type)) {
+        /* reading a property of null/undefined throws a TypeError (JS);
+         * with `?.` it yields undefined without evaluating the rest */
+        if (optional) return estr("mochi_undef()", CT_MOCHI_VAL, 0, 0, NULL);
+        return nullish_guard(em, o, prop, 0);
+    }
     /* function.length: params before the first default / rest — must be
      * checked FIRST, because a function name used as a value is now boxed
      * to CT_MOCHI_VAL (the callable), which would otherwise take the generic
@@ -201,13 +235,13 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
         }
     if (o.type == CT_MOCHI_VAL && strcmp(prop, "length") == 0) {
             Buf b; b_init(&b);
-            b_putf(&b, "mochi_val_get(%s, \"length\")", o.code);
+            b_putf(&b, optional ? "mochi_val_get_or_undef(%s, \"length\")" : "mochi_val_get(%s, \"length\")", o.code);
             return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
         }
     if (o.type == CT_MOCHI_VAL) {
         Buf b; b_init(&b);
         Buf k; b_init(&k); c_lit(&k, prop);
-        b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
+        b_putf(&b, optional ? "mochi_val_get_or_undef(%s, %s)" : "mochi_val_get(%s, %s)", o.code, k.s);
         free(k.s);
         return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
     }
@@ -559,6 +593,12 @@ void ensure_dk_helpers(Emit *em, const char *sn) {
 
 EStr emit_member(Emit *em, CmcNode *n) {
     EStr o = emit_expr(em, n->obj);
+    if (is_nullish_type(o.type)) {
+        /* reading a property of null/undefined throws a TypeError (JS);
+         * with `?.` it yields undefined without evaluating the rest */
+        if (n->optional) return estr("mochi_undef()", CT_MOCHI_VAL, 0, 0, NULL);
+        return nullish_guard(em, o, (!n->computed && n->prop && n->prop->name) ? n->prop->name : NULL, 0);
+    }
     if (n->computed) {
         EStr idx = emit_expr(em, n->prop);
         if (n->prop && n->prop->kind == N_IDENT) {
@@ -609,7 +649,7 @@ EStr emit_member(Emit *em, CmcNode *n) {
         Buf b; b_init(&b);
         if (o.type == CT_MOCHI_VAL || cmc_is_val_code(o.code)) {
             Buf k; b_init(&k); co_str(em, &k, idx);
-            b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
+            b_putf(&b, n->optional ? "mochi_val_get_or_undef(%s, %s)" : "mochi_val_get(%s, %s)", o.code, k.s);
             free(k.s);
             return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
         }
@@ -1035,6 +1075,14 @@ static CmcType widen_field_type(CmcType fk, CmcType rt) {
 }
 
 static void emit_member_assign(Emit *em, Buf *b, EStr o, const char *prop, EStr r) {
+    if (is_nullish_type(o.type)) {
+        /* writing a property of null/undefined throws a TypeError (JS);
+         * mochi_throw_typeerror never returns, so the assignment value is
+         * never stored. */
+        EStr t = nullish_guard(em, o, prop, 1);
+        b_putf(b, "%s", t.code);
+        return;
+    }
     /* a class setter (`set value(x)`) owns the store: assigning to the
      * property is a method call, not a data write, and must not add a
      * struct field that would shadow the accessor for dynamic key reads. */
