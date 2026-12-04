@@ -703,8 +703,13 @@ CmcType cmc_type_of(CmcCtx *ctx, CmcEnv *env, CmcNode *n) {
                     }
             const char *prop = n->prop ? n->prop->name : "";
             if (ot == CT_ARR && strcmp(prop, "length") == 0) return CT_INT;
-            if (ot == CT_STR && strcmp(prop, "length") == 0) return CT_INT;
-            if (ot == CT_STR) return CT_STR;
+                        if (ot == CT_STR && strcmp(prop, "length") == 0) return CT_INT;
+                        /* any other property on a typed string/array is a METHOD VALUE:
+                         * emit_member_field boxes it (mochi_method_value), so typing the
+                         * read as CT_STR/CT_ARR types the C variable `const char *` and
+                         * `var sm = "abc".split;` then fails to compile when sm is
+                         * called. Keep the inferred type equal to what is emitted. */
+                        if (ot == CT_STR) return CT_MOCHI_VAL;
             if (ot == CT_OBJ) {
                 /* look up symbol for struct */
                 if (n->obj->kind == N_IDENT) {
