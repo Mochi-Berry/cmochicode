@@ -305,6 +305,8 @@ static mochi_val mochi_builtin_obj(const char *name);
 static mochi_val mochi_val_get(mochi_val v, const char *k);
 static mochi_val mochi_num_tofixed_shim(int argc, mochi_val *argv, void *env);
 static mochi_val mochi_num_tostring_shim(int argc, mochi_val *argv, void *env);
+static int      mochi_regex_test(mochi_val re, const char *s);
+static const char *mochi_regex_pattern(mochi_val re);
 static mochi_val mochi_invoke(mochi_val fn, mochi_val self, int argc, mochi_val *argv) {
     mochi_push_this(self);
     mochi_val r = mochi_call(fn, argc, argv);
@@ -386,6 +388,13 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
                 if (iv.t == 4 && iv.p) return iv;
             }
             return mochi_arr_box(mochi_array_slice(mochi_arr_or_empty(src), 0, mochi_arr_or_empty(src)->len));
+        }
+        if (!strcmp(nm, "RegExp")) {
+            if (!strcmp(k, "test") && argc >= 1)
+                return mochi_bool(mochi_regex_test(v, mochi_val_str(argv[0])));
+            if (!strcmp(k, "source")) return mochi_module_get(m, "__pattern");
+            if (!strcmp(k, "toString"))
+                return mochi_module_get(m, "__pattern");
         }
         mochi_val f = mochi_module_get(m, k);
         if (!mochi_is_fn(f)) {
@@ -1937,6 +1946,32 @@ static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int
         caps->start[g] = os; caps->end[g] = oe;
         return -1;
     }
+    if (p[pi] == '[') {
+        /* bracket class: ranges (a-z), lists (abc), negation ([^...]),
+         * escapes (\d \w \s) and a trailing literal '-' (x-) */
+        int close = pi + 1;
+        if (close < plen && p[close] == '^') close++;
+        while (close < plen && p[close] != ']') close += (p[close] == '\\' && close + 1 < plen) ? 2 : 1;
+        if (close >= plen) return -1;
+        if (si >= slen) return -1;
+        int neg = (p[pi + 1] == '^');
+        int c0 = (unsigned char)s[si];
+        int matched = 0;
+        for (int j = pi + 1 + neg; j < close; ) {
+            if (p[j] == '\\' && j + 1 < close) {
+                if (cmc_re_class_match(c0, p[j + 1])) { matched = 1; break; }
+                j += 2; continue;
+            }
+            if (j + 2 < close && p[j + 1] == '-' && p[j + 2] != ']') {
+                if (c0 >= (unsigned char)p[j] && c0 <= (unsigned char)p[j + 2]) { matched = 1; break; }
+                j += 3; continue;
+            }
+            if (c0 == (unsigned char)p[j]) { matched = 1; break; }
+            j++;
+        }
+        if (neg ? !matched : matched) { *next = close + 1; return si + 1; }
+        return -1;
+    }
     if (si >= slen) return -1;
     if (p[pi] == '\\' && pi + 1 < plen) {
         *next = pi + 2;
@@ -1969,11 +2004,20 @@ static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int 
     int plen = (int)strlen(p);
     if (pi >= plen) return si;
     if (p[pi] == ')') return si;
+    /* `$` is a zero-width end anchor: only a position at the very end fits */
+    if (p[pi] == '$' && pi + 1 >= plen) return si == slen ? si : -1;
     int atom_end;
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
         if (close < 0) return -1;
         atom_end = close + 1;
+    } else if (p[pi] == '[') {
+        /* a bracket class is one atom: skip to the closing ']' (an escaped
+         * \] inside and a leading ^ negation do not end the class) */
+        int j = pi + 1;
+        if (j < plen && p[j] == '^') j++;
+        while (j < plen && p[j] != ']') j += (p[j] == '\\' && j + 1 < plen) ? 2 : 1;
+        atom_end = (j < plen) ? j + 1 : pi + 1;
     } else if (p[pi] == '\\' && pi + 1 < plen) atom_end = pi + 2;
     else atom_end = pi + 1;
     char q = 0;
@@ -2006,6 +2050,16 @@ static int cmc_re_first(const char *s, const char *pat, int from, int *ms, int *
     *ngroups = 0;
     for (int i = 0; i < plen; i++) if (pat[i] == '(') (*ngroups)++;
     if (*ngroups > CMC_RE_MAX_GROUPS) *ngroups = CMC_RE_MAX_GROUPS;
+    /* `^` anchors the match to the start of the subject: only position 0 can
+     * satisfy it. Without the m flag (not modelled here) there is no other
+     * position, so an anchored pattern gets exactly one attempt. */
+    if (plen > 0 && pat[0] == '^') {
+        for (int g = 0; g < CMC_RE_MAX_GROUPS; g++) { caps->start[g] = -1; caps->end[g] = -1; }
+        if (from > 0) return 0;
+        int en = cmc_re_seq_match(s, slen, pat, 1, 0, caps, *ngroups);
+        if (en >= 0) { *ms = 0; *me = en; return 1; }
+        return 0;
+    }
     for (int st = from; st <= slen; st++) {
         for (int g = 0; g < CMC_RE_MAX_GROUPS; g++) { caps->start[g] = -1; caps->end[g] = -1; }
         int en = cmc_re_seq_match(s, slen, pat, 0, st, caps, *ngroups);

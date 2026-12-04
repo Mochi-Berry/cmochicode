@@ -679,7 +679,7 @@ CmcType cmc_type_of(CmcCtx *ctx, CmcEnv *env, CmcNode *n) {
     switch (n->kind) {
         case N_NUM:    return (n->num == (long long)n->num) ? CT_INT : CT_DOUBLE;
         case N_BIGINT: return CT_INT64;
-        case N_STR:    return CT_STR;
+        case N_STR:    return n->is_regex ? CT_MOCHI_VAL : CT_STR;
         case N_BOOL:   return CT_BOOL;
         case N_NULL:   return CT_NULL;
         case N_UNDEF:  return CT_UNDEF;
