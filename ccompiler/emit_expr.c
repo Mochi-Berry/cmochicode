@@ -201,8 +201,8 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
         }
     if (o.type == CT_MOCHI_VAL && strcmp(prop, "length") == 0) {
             Buf b; b_init(&b);
-            b_putf(&b, "mochi_val_length(%s)", o.code);
-            return estr(b.s, CT_INT, 0, 0, NULL);
+            b_putf(&b, "mochi_val_get(%s, \"length\")", o.code);
+            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
         }
     if (o.type == CT_MOCHI_VAL) {
         Buf b; b_init(&b);
@@ -276,6 +276,14 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
                     && prop && !strcmp(prop, "toString")) {
                 return estr("mochi_fn_box_n(mochi_num_tostring_shim, NULL, \"toString\")",
                                   CT_MOCHI_VAL, 0, 0, NULL);
+            }
+            /* Primitive numeric receiver: only Number.prototype methods exist.
+             * Any OTHER property read is undefined in JS. The previous
+             * fallback emitted `<num>->field` (C error) for `.length` and a
+             * folded `0` under `typeof`; both must be `mochi_undef()`. */
+            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64
+                    || o.type == CT_BOOL) && prop) {
+                return estr("mochi_undef()", CT_MOCHI_VAL, 0, 0, NULL);
             }
         Buf b; b_init(&b);
         member_base(em, &b, o);
@@ -3425,20 +3433,64 @@ EStr emit_call(Emit *em, CmcNode *n) {
                         return estr(b.s, CT_BOOL, 0, 0, NULL);
                     }
                     if (strcmp(prop, "from") == 0) {
+                        /* JS: Array.from(arrayLike[, mapFn]). Fast paths:
+                         *   - static object shape with a `length` field: a counted
+                         *     loop (element = undefined — index fields are not
+                         *     addressable at runtime), mapFn applied when given.
+                         *   - anything boxed / CT_ARR / CT_STR: runtime helper
+                         *     mochi_from_arraylike (handles arrays, strings,
+                         *     no-fn vs mapFn).
+                         * Anything else: warn (once, not on the dry passes) and
+                         * emit an empty array so downstream code still links. */
                         EStr a = emit_expr(em, n->args[0]);
-                        if (a.type == CT_ARR || a.type == CT_MOCHI_VAL) {
-                            Buf b; b_init(&b);
-                            const char *ac = (a.type == CT_ARR) ? a.code : NULL;
-                            if (!ac) {
-                                Buf ab; b_init(&ab);
-                                b_putf(&ab, "mochi_arr_or_empty(%s)", a.code);
-                                ac = cmc_arena_strndup(em->ctx->arena, ab.s, strlen(ab.s));
-                                free(ab.s);
+                        EStr fa = (n->nargs >= 2)
+                            ? emit_expr(em, n->args[1])
+                            : estr("mochi_undef()", CT_MOCHI_VAL, 0, 0, NULL);
+                        if (a.type == CT_OBJ && a.struct_name &&
+                            cmc_struct_field_kind(a.struct_name, "length") != CT_UNKNOWN) {
+                            const char *rv = tmp_name(em, "__fromr");
+                            const char *fv = tmp_name(em, "__fromfn");
+                            const char *iv = tmp_name(em, "__fromi");
+                            const char *nv = tmp_name(em, "__fromn");
+                            char buf[640];
+                            Buf lb; b_init(&lb); member_base(em, &lb, a);
+                            b_put(&lb, cmc_field_ident("length"));
+                            snprintf(buf, sizeof buf, "mochi_array *%s = mochi_array_new();", rv);
+                            e_preline(em, buf);
+                            snprintf(buf, sizeof buf, "mochi_val %s = mochi_undef();", fv);
+                            e_preline(em, buf);
+                            if (n->nargs >= 2) {
+                                snprintf(buf, sizeof buf, "%s = %s;", fv, fa.code);
+                                e_preline(em, buf);
                             }
-                            b_putf(&b, "mochi_array_slice(%s, 0, (%s)->len)", ac, ac);
+                            snprintf(buf, sizeof buf, "int %s = (int)(%s);", nv, lb.s);
+                            e_preline(em, buf); free(lb.s);
+                            snprintf(buf, sizeof buf, "for (int %s = 0; %s < %s; %s++) {", iv, iv, nv, iv);
+                            e_preline(em, buf);
+                            e_preline(em, "  mochi_val el = mochi_undef();");
+                            snprintf(buf, sizeof buf,
+                                     "  if ((%s).t != 6) el = mochi_invoke(%s, mochi_undef(), 2, (mochi_val[]){ el, mochi_num((double)%s) });",
+                                     fv, fv, iv);
+                            e_preline(em, buf);
+                            snprintf(buf, sizeof buf, "  mochi_array_push(%s, el);", rv);
+                            e_preline(em, buf);
+                            e_preline(em, "}");
+                            return estr(rv, CT_ARR, 0, 1, NULL);
+                        }
+                        if (a.type == CT_ARR || a.type == CT_MOCHI_VAL || a.type == CT_STR) {
+                            Buf b; b_init(&b);
+                            if (a.type == CT_ARR) b_putf(&b, "mochi_arr_box(%s)", a.code);
+                            else if (a.type == CT_STR) b_putf(&b, "mochi_str(%s)", a.code);
+                            else b_put(&b, a.code);
+                            Buf fa2; b_init(&fa2);
+                            b_put(&fa2, b.s); free(b.s);
+                            b_init(&b);
+                            b_putf(&b, "mochi_from_arraylike(%s, %s)", fa2.s, fa.code);
+                            free(fa2.s);
                             return estr(b.s, CT_ARR, 0, 1, NULL);
                         }
-                        fprintf(stderr, "cmochi: warning: Array.from over this value is unsupported\n");
+                        if (!em->dry)
+                            fprintf(stderr, "cmochi: warning: Array.from over this value is unsupported\n");
                         return estr("mochi_array_new()", CT_ARR, 0, 1, NULL);
                     }
                 }

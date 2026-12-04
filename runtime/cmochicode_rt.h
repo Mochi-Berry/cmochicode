@@ -523,7 +523,12 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
      * read on one used to fall through to undef. Serve the known methods. */
     if (v.t == 0 && k && !strcmp(k, "toFixed"))
         return mochi_fn_box_n(mochi_num_tofixed_shim, NULL, "toFixed");
-    if (v.t == 4 && v.p && k) return mochi_array_get((mochi_array *)v.p, (int)atoi(k));
+    if (v.t == 4 && v.p && k) {
+        if (!strcmp(k, "length")) return mochi_num((double)((mochi_array *)v.p)->len);
+        return mochi_array_get((mochi_array *)v.p, (int)atoi(k));
+    }
+    if (v.t == 1 && v.s && k && !strcmp(k, "length"))
+        return mochi_num((double)strlen(v.s));
     if (v.t == 5 && v.p && !mochi_is_module(v) && !mochi_is_fn(v)) {
         CmcModule *ad = mochi_obj_adapter(v.p, 0);
         if (ad) return mochi_module_get(ad, k);
@@ -1155,6 +1160,30 @@ static inline mochi_array *mochi_array_slice(mochi_array *a, int s, int e) {
     if (e > n) e = n;
     for (int i = s; i < e; i++) mochi_array_push(r, a->items[i]);
     return r;
+}
+/* Array.from(arrayLike, mapFn?): array (copied), string (chars), or an
+ * array-like object module with an `__items` array. `fn` is undefined
+ * (t==6) when no mapping callback is given. Returns a NEW array. */
+static inline mochi_array *mochi_from_arraylike(mochi_val v, mochi_val fn) {
+    mochi_array *out = mochi_array_new();
+    int use_fn = (fn.t != 6);
+    if (v.t == 1 && v.s) {
+        size_t n = strlen(v.s);
+        for (size_t i = 0; i < n; i++) {
+            char ch[2] = { v.s[i], 0 };
+            mochi_val el = mochi_str(mochi_map_strdup(ch));   /* ASCII; multibyte chars split — see docs */
+            if (use_fn) el = mochi_invoke(fn, mochi_undef(), 2, (mochi_val[]){ el, mochi_num((double)i) });
+            mochi_array_push(out, el);
+        }
+        return out;
+    }
+    mochi_array *src = mochi_arr_or_empty(v);   /* non-array/undefined -> empty source */
+    for (int i = 0; i < src->len; i++) {
+        mochi_val el = src->items[i];
+        if (use_fn) el = mochi_invoke(fn, mochi_undef(), 2, (mochi_val[]){ el, mochi_num((double)i) });
+        mochi_array_push(out, el);
+    }
+    return out;
 }
 static inline mochi_array *mochi_array_from_argv(mochi_val *argv, int start, int argc) {
     mochi_array *r = mochi_array_new();

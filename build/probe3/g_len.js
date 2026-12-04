@@ -1,0 +1,10 @@
+console.log(typeof (true).length);
+console.log(typeof (5).length);
+console.log(typeof (function(){}).length);
+const b = [1,2,3];
+console.log(b.length);
+const f = (x) => x;
+const g = f;
+console.log([1,2].length + 1);
+const o = { length: 3 };
+console.log(o.length);
