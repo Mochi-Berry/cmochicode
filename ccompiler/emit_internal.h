@@ -111,6 +111,8 @@ void b_ensure(Buf *b, size_t n);
 void b_put(Buf *b, const char *s);
 void b_putn(Buf *b, const char *s, size_t n);
 void b_putf(Buf *b, const char *fmt, ...);
+int cmc_fn_arity(const CmcNode *fn);
+char *cmc_rename_box_fn(const char *code, const char *name);
 EStr estr(const char *code, CmcType t, int esc, int ptr, const char *sn);
 void e_line(Emit *em, const char *s);
 void        ensure_keys_helpers(Emit *em, const char *sn);

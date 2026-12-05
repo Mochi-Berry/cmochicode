@@ -510,3 +510,38 @@ void collect_cstr(Emit *em, CmcNode *n) {
     for (int i = 0; i < n->nexprs; i++) collect_cstr(em, n->exprs[i]);
     for (int i = 0; i < n->nparams; i++) collect_cstr(em, n->params[i]);
 }
+
+/* JS fn.length: params before the first default (N_ASSIGN) or rest param. */
+int cmc_fn_arity(const CmcNode *fn) {
+    if (!fn || !fn->params) return 0;
+    int n = 0;
+    for (int i = 0; i < fn->nparams; i++) {
+        const CmcNode *p = fn->params[i];
+        if (p->is_rest || p->kind == N_ASSIGN) break;
+        n++;
+    }
+    return n;
+}
+
+/* If `code` is a fn-box expression (`mochi_fn_box_n*(..., "OLD"[, arity])`),
+   return a fresh malloc'd string identical except the trailing string-literal
+   (the box's display name, i.e. the LAST quoted string in the expression) is
+   replaced by `name`. Returns NULL when the shape doesn't match. Caller frees. */
+char *cmc_rename_box_fn(const char *code, const char *name) {
+    size_t len = strlen(code);
+    if (!len || len < 4) return NULL;
+    if (!strstr(code, "mochi_fn_box_n")) return NULL;
+    size_t close = (size_t)-1;
+    for (size_t i = len; i-- > 0;) { if (code[i] == '"') { close = i; break; } }
+    if (close == (size_t)-1 || close == 0) return NULL;
+    size_t open = (size_t)-1;
+    for (size_t i = close; i-- > 0;) { if (code[i] == '"') { open = i; break; } }
+    if (open == (size_t)-1) return NULL;
+    size_t nl = strlen(name);
+    char *out = (char *)malloc(open + 1 + nl + (len - close) + 1);
+    if (!out) return NULL;
+    memcpy(out, code, open + 1);
+    memcpy(out + open + 1, name, nl);
+    memcpy(out + open + 1 + nl, code + close, len - close + 1);
+    return out;
+}

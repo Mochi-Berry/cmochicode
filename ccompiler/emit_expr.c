@@ -75,8 +75,8 @@ EStr emit_ident(Emit *em, CmcNode *n) {
     if (s) {
         if (s->kind == SYM_FUNC) {
             /* a function used as a value: box it into a callable (t=5) */
-            char buf[128];
-            snprintf(buf, sizeof buf, "mochi_fn_box_n(__shim_%s, NULL, \"%s\")", s->cname, n->name);
+            char buf[160];
+            snprintf(buf, sizeof buf, "mochi_fn_box_n_a(__shim_%s, NULL, \"%s\", %d)", s->cname, n->name, s->func_node ? cmc_fn_arity(s->func_node) : -1);
             const char *box = cmc_arena_strndup(em->ctx->arena, buf, strlen(buf));
             return estr(box, CT_MOCHI_VAL, 0, 0, NULL);
         }
@@ -303,12 +303,12 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
              * field. Number.prototype methods are served by the runtime instead. */
             if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
                     && prop && !strcmp(prop, "toFixed")) {
-                return estr("mochi_fn_box_n(mochi_num_tofixed_shim, NULL, \"toFixed\")",
+                return estr("mochi_fn_box_n_a(mochi_num_tofixed_shim, NULL, \"toFixed\", 1)",
                                   CT_MOCHI_VAL, 0, 0, NULL);
             }
             if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
                     && prop && !strcmp(prop, "toString")) {
-                return estr("mochi_fn_box_n(mochi_num_tostring_shim, NULL, \"toString\")",
+                return estr("mochi_fn_box_n_a(mochi_num_tostring_shim, NULL, \"toString\", 0)",
                                   CT_MOCHI_VAL, 0, 0, NULL);
             }
             /* Primitive numeric receiver: only Number.prototype methods exist.
@@ -1231,22 +1231,9 @@ EStr emit_assign(Emit *em, CmcNode *n) {
         }
         if (n->op == TK_EQ) {
             /* `name = arrow` also names the box (JS name inference) */
-            if (n->rhs->kind == N_ARROW && r.code && strstr(r.code, "mochi_fn_box_n(")) {
-                size_t len = strlen(r.code);
-                if (len > 3 && r.code[len - 1] == ')' && r.code[len - 2] == '\"') {
-                    size_t close = len - 2, open = close;
-                    while (open > 0 && r.code[open - 1] != '\"') open--;
-                    if (open > 0) {
-                        size_t nl = strlen(n->lhs->name);
-                        char *nc = (char *)malloc(open + nl + 2 + (len - close) + 1);
-                        if (nc) {
-                            memcpy(nc, r.code, open);
-                            memcpy(nc + open, n->lhs->name, nl);
-                            strcpy(nc + open + nl, r.code + close);
-                            r.code = nc;
-                        }
-                    }
-                }
+            if (n->rhs->kind == N_ARROW && r.code) {
+                char *renamed = cmc_rename_box_fn(r.code, n->lhs->name);
+                if (renamed) r.code = renamed;
             }
             Buf rv; b_init(&rv);
             if (t == CT_STR) co_str(em, &rv, r);
@@ -2381,7 +2368,7 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
         free(sh.s);
     }
     free(pt); free(pname); free(pdef);
-    char boxbuf[96];
+    char boxbuf[256];
     if (nfv > 0) {
         /* allocate the env struct and snapshot the captured locals now */
         const char *up = tmp_name(em, "up");
@@ -2413,9 +2400,9 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
             b_putf(&st, "%s->%s = %s;", up, fv[i].name, src);
             e_line(em, st.s); free(st.s);
         }
-        snprintf(boxbuf, sizeof boxbuf, "mochi_fn_box_n(__shim_%s, %s, \"%s\")", fnname, up, fnname);
+        snprintf(boxbuf, sizeof boxbuf, "mochi_fn_box_n_a(__shim_%s, %s, \"%s\", %d)", fnname, up, fnname, cmc_fn_arity(n));
     } else {
-        snprintf(boxbuf, sizeof boxbuf, "mochi_fn_box_n(__shim_%s, NULL, \"%s\")", fnname, fnname);
+        snprintf(boxbuf, sizeof boxbuf, "mochi_fn_box_n_a(__shim_%s, NULL, \"%s\", %d)", fnname, fnname, cmc_fn_arity(n));
     }
     const char *box = cmc_arena_strndup(em->ctx->arena, boxbuf, strlen(boxbuf));
     return estr(box, CT_MOCHI_VAL, 0, 0, NULL);

@@ -398,7 +398,7 @@ EStr emit_new(Emit *em, CmcNode *n) {
     CmcSym *fs = is_class ? NULL : cmc_env_lookup(&em->env, nm);
     if (fs && fs->kind == SYM_FUNC && nm && *nm) {
         Buf call; b_init(&call);
-        b_putf(&call, "mochi_new_fn_instance(mochi_fn_box_n(__shim_%s, NULL, \"%s\")", nm, nm);
+        b_putf(&call, "mochi_new_fn_instance(mochi_fn_box_n_a(__shim_%s, NULL, \"%s\", %d)", fs->cname, nm, cmc_fn_arity(fs->func_node));
         if (n->nargs) {
             b_putf(&call, ", %d, ", n->nargs);
             Buf argv; b_init(&argv);

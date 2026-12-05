@@ -91,21 +91,25 @@ typedef mochi_val (*mochi_fn_ptr)(int argc, mochi_val *argv, void *env);
 #define CMC_FN_MAGIC 0x4d434646u
 typedef struct MochiMapEntry MochiMapEntry;
 typedef struct { MochiMapEntry *head; MochiMapEntry *tail; size_t len; } mochi_map;
-typedef struct { unsigned magic; mochi_fn_ptr fn; void *env; const char *name; mochi_map *props; } mochi_fnrec;
+typedef struct { unsigned magic; mochi_fn_ptr fn; void *env; const char *name; mochi_map *props; int arity; } mochi_fnrec;
 #define CMC_FN_CACHE_MAX 128
 typedef struct { mochi_fn_ptr fn; void *env; mochi_val v; } CmcFnCache;
 static CmcFnCache cmc_fn_cache[CMC_FN_CACHE_MAX];
 static int cmc_fn_cache_n = 0;
-static mochi_val mochi_fn_box_n(mochi_fn_ptr fn, void *env, const char *name) {
+/* arity = declared params before the first default/rest (JS fn.length). -1 = unknown. */
+static mochi_val mochi_fn_box_n_a(mochi_fn_ptr fn, void *env, const char *name, int arity) {
     for (int i = 0; i < cmc_fn_cache_n; i++)
         if (cmc_fn_cache[i].fn == fn && cmc_fn_cache[i].env == env) return cmc_fn_cache[i].v;
     mochi_fnrec *r = (mochi_fnrec *)CMC_ALLOC(sizeof(mochi_fnrec));
     r->magic = CMC_FN_MAGIC; r->fn = fn; r->env = env; r->name = name;
-    r->props = NULL;
+    r->props = NULL; r->arity = arity;
     mochi_val v; v.t = 5; v.n = 0; v.s = NULL; v.p = r;
     if (cmc_fn_cache_n < CMC_FN_CACHE_MAX)
         cmc_fn_cache[cmc_fn_cache_n++] = (CmcFnCache){ fn, env, v };
     return v;
+}
+static mochi_val mochi_fn_box_n(mochi_fn_ptr fn, void *env, const char *name) {
+    return mochi_fn_box_n_a(fn, env, name, -1);
 }
 static mochi_val mochi_fn_box(mochi_fn_ptr fn, void *env) {
     return mochi_fn_box_n(fn, env, NULL);
@@ -486,6 +490,8 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
             }
             return p;
         }
+        if (!strcmp(k, "length"))
+            return mochi_num(f->arity >= 0 ? f->arity : 0);
         return mochi_map_get(f->props, k);
     }
     if (mochi_is_module(v)) {
@@ -688,6 +694,7 @@ static inline double mochi_to_number(mochi_val v) {
  * numbers/bools/null bare — what JSON.stringify emits. */
 static inline const char *mochi_val_str(mochi_val v);
 static inline const char *mochi_val_json(mochi_val v){
+    if (v.t==0 && !isfinite(v.n)) return "null";  /* JSON has no NaN/Infinity */
     if (v.t==5 && v.p && ((CmcModule *)v.p)->magic == CMC_MODULE_MAGIC)
         return mochi_json_stringify((CmcModule *)v.p);
     if (v.t==5 && v.p) {
@@ -1421,7 +1428,12 @@ static inline const char *mochi_array_json(mochi_array *a) {
     off += snprintf(buf+off, 4096 - off, "[");
     if (a) for (int i = 0; i < a->len && off < 4000; i++) {
         if (i) off += snprintf(buf+off, 4096 - off, ",");
-        off += snprintf(buf+off, 4096 - off, "%s", mochi_val_json(a->items[i]));
+        /* JSON.stringify: undefined/function elements become null */
+        if (a->items[i].t == 6 || (a->items[i].t == 5 && a->items[i].p &&
+            ((mochi_fnrec *)a->items[i].p)->magic == CMC_FN_MAGIC))
+            off += snprintf(buf+off, 4096 - off, "null");
+        else
+            off += snprintf(buf+off, 4096 - off, "%s", mochi_val_json(a->items[i]));
     }
     snprintf(buf+off, 4096 - off, "]");
     return buf;

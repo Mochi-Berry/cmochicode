@@ -399,26 +399,9 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                             flush_pre(em);
                             /* arrow assigned to a named var: display the var name in
                              * `[Function: name]` instead of the internal __cmc_fn_N */
-                            if (d->rhs && d->rhs->kind == N_ARROW && e.code &&
-                                strstr(e.code, "mochi_fn_box_n(")) {
-                                /* the box ends with:  ..., "shimname")  — swap that
-                                 * final literal for the declared variable name */
-                                size_t len = strlen(e.code);
-                                if (len > 3 && e.code[len - 1] == ')' && e.code[len - 2] == '\"') {
-                                    size_t close = len - 2;      /* the closing quote */
-                                    size_t open = close;
-                                    while (open > 0 && e.code[open - 1] != '\"') open--;
-                                    if (open > 0) {
-                                        size_t namelen = strlen(target->name);
-                                        char *nc = (char *)malloc(open + namelen + 2 + (len - close) + 1);
-                                        if (nc) {
-                                            memcpy(nc, e.code, open);
-                                            memcpy(nc + open, target->name, namelen);
-                                            strcpy(nc + open + namelen, e.code + close);
-                                            e.code = nc;
-                                        }
-                                    }
-                                }
+                            if (d->rhs && d->rhs->kind == N_ARROW && e.code) {
+                                char *renamed = cmc_rename_box_fn(e.code, target->name);
+                                if (renamed) e.code = renamed;
                             }
                             CmcSym *gs = cmc_env_lookup(&em->env, target->name);
                                             /* `new Map()/Set()/Error()/...` are boxed runtime values; the
@@ -1116,8 +1099,8 @@ void emit_export(Emit *em, CmcNode *n) {
             CmcSym *s = cmc_env_lookup(&em->env, nm);
             const char *cname = (s && s->cname) ? s->cname : f->fname;
             Buf key; b_init(&key); c_lit(&key, nm);
-            e_linef(em, "mochi_module_set(cmochi_module_root(), %s, mochi_fn_box_n(__shim_%s, NULL, %s));",
-                    key.s, cname, key.s);
+            e_linef(em, "mochi_module_set(cmochi_module_root(), %s, mochi_fn_box_n_a(__shim_%s, NULL, %s, %d));",
+                    key.s, cname, key.s, cmc_fn_arity(f));
             free(key.s);
             return;
         }
