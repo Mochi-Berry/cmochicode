@@ -55,7 +55,21 @@ static CmcNode *parse_for(Parser *p) {
     if (accept(p, TK_SEMI)) {
         if (!check(p, TK_SEMI)) n->test = parse_expr(p, 2);
         expect(p, TK_SEMI);
-        if (!check(p, TK_RPAREN)) n->update = parse_expr(p, 2);
+        if (!check(p, TK_RPAREN)) {
+            CmcNode *upd = parse_expr(p, 2);
+            if (check(p, TK_COMMA)) {
+                /* `for (...; ...; i++, j--)`: the comma operator is legal here */
+                int cap = 4, cnt = 0;
+                CmcNode **items = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+                items[cnt++] = upd;
+                while (accept(p, TK_COMMA))
+                    items[cnt++] = parse_expr(p, 2);
+                CmcNode *seq = new_node(p, N_SEQ);
+                seq->stmts = items; seq->nstmts = cnt;
+                upd = seq;
+            }
+            n->update = upd;
+        }
     }
     expect(p, TK_RPAREN);
     n->stmt = parse_stmt(p);

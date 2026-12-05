@@ -354,7 +354,8 @@ EStr emit_call(Emit *em, CmcNode *n) {
              strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
              strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
              strcmp(prop, "find") == 0 || strcmp(prop, "sort") == 0 ||
-             strcmp(prop, "findLast") == 0 || strcmp(prop, "reduceRight") == 0)) {
+             strcmp(prop, "findLast") == 0 || strcmp(prop, "reduceRight") == 0 ||
+             strcmp(prop, "flatMap") == 0)) {
             return emit_arr_higher(em, n, prop, o);
         }
         if (m->obj && m->obj->kind == N_IDENT && m->obj->name &&
@@ -480,6 +481,34 @@ EStr emit_call(Emit *em, CmcNode *n) {
                 fprintf(stderr, "cmochi: warning: Array.from over this value is unsupported\n");
                 return estr("0", CT_UNKNOWN, 0, 0, NULL);
             }
+        }
+        if (m->obj->kind == N_IDENT && strcmp(m->obj->name, "Number") == 0) {
+            /* Number.parseInt / parseFloat / isInteger / isFinite / isNaN */
+            EStr *args = (EStr *)malloc(sizeof(EStr) * (n->nargs ? n->nargs : 1));
+            for (int i = 0; i < n->nargs; i++) args[i] = emit_expr(em, n->args[i]);
+            Buf b; b_init(&b);
+            CmcType t = CT_DOUBLE;
+            if (strcmp(prop, "parseInt") == 0) {
+                Buf s0; b_init(&s0); co_str(em, &s0, args[0]);
+                t = CT_INT;
+                if (n->nargs > 1) { Buf r; b_init(&r); co_num(em, &r, args[1]); b_putf(&b, "(int)strtol(%s, NULL, %s)", s0.s, r.s); free(r.s); }
+                else b_putf(&b, "(int)strtol(%s, NULL, 10)", s0.s);
+                free(s0.s);
+            } else if (strcmp(prop, "parseFloat") == 0) {
+                Buf s0; b_init(&s0); co_str(em, &s0, args[0]);
+                b_putf(&b, "atof(%s)", s0.s); free(s0.s);
+            } else if (strcmp(prop, "isInteger") == 0) {
+                Buf v; b_init(&v); co_num(em, &v, args[0]); t = CT_BOOL;
+                b_putf(&b, "mochi_num_is_integer(%s)", v.s); free(v.s);
+            } else if (strcmp(prop, "isFinite") == 0) {
+                Buf v; b_init(&v); co_num(em, &v, args[0]); t = CT_BOOL;
+                b_putf(&b, "isfinite(%s)", v.s); free(v.s);
+            } else if (strcmp(prop, "isNaN") == 0) {
+                Buf v; b_init(&v); co_num(em, &v, args[0]); t = CT_BOOL;
+                b_putf(&b, "isnan(%s)", v.s); free(v.s);
+            } else b_put(&b, "0");
+            free(args);
+            return estr(b.s, t, 0, 0, NULL);
         }
         if (m->obj->kind == N_IDENT && strcmp(m->obj->name, "Math") == 0) {
             EStr *args = (EStr *)malloc(sizeof(EStr) * (n->nargs ? n->nargs : 1));
@@ -677,6 +706,21 @@ EStr emit_call(Emit *em, CmcNode *n) {
             } else if (strcmp(prop, "flat") == 0) {
                 b_putf(&b, "mochi_array_flat(%s)", o.code);
                 t = CT_ARR;
+            } else if (strcmp(prop, "toSorted") == 0 || strcmp(prop, "toReversed") == 0) {
+                /* ES2023 copy-on-write: the receiver must survive */
+                if (strcmp(prop, "toReversed") == 0)
+                    b_putf(&b, "mochi_array_reverse(mochi_array_slice(%s, 0, (%s)->len))",
+                           o.code, o.code);
+                else
+                    b_putf(&b, "mochi_array_to_sorted(%s)", o.code);
+                t = CT_ARR;
+            } else if (strcmp(prop, "with") == 0 && n->nargs == 2) {
+                /* JS: with(index, value) */
+                Buf wi; b_init(&wi); co_int(&wi, args[0]);
+                Buf wv; b_init(&wv); co_box(&wv, args[1]);
+                b_putf(&b, "mochi_array_with(%s, %s, %s)", o.code, wi.s, wv.s);
+                free(wv.s); free(wi.s);
+                t = CT_ARR;
             } else if (strcmp(prop, "lastIndexOf") == 0) {
                 Buf v; b_init(&v); co_num(em, &v, args[0]);
                 b_putf(&b, "mochi_array_last_index_of(%s, %s)", o.code, v.s);
@@ -688,7 +732,7 @@ EStr emit_call(Emit *em, CmcNode *n) {
             } else if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
                        strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
                        strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
-                       strcmp(prop, "find") == 0) {
+                       strcmp(prop, "find") == 0 || strcmp(prop, "flatMap") == 0) {
                 EStr r = emit_arr_higher(em, n, prop, o);
                 free(args);
                 return r;
@@ -783,6 +827,38 @@ EStr emit_call(Emit *em, CmcNode *n) {
             }
             b_put(&b, ")");
             return estr(b.s, CT_UNKNOWN, 0, 0, NULL);
+        }
+        if (o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64) {
+            /* Number.prototype methods on a numeric receiver */
+            EStr *nargs = (EStr *)malloc(sizeof(EStr) * (n->nargs ? n->nargs : 1));
+            for (int i = 0; i < n->nargs; i++) nargs[i] = emit_expr(em, n->args[i]);
+            Buf nb; b_init(&nb);
+            Buf rx; b_init(&rx); co_num(em, &rx, o);
+            CmcType t = CT_DOUBLE;
+            if (strcmp(prop, "toString") == 0) {
+                if (n->nargs > 0) { Buf r; b_init(&r); co_num(em, &r, nargs[0]); b_putf(&nb, "mochi_num_to_string(%s, (int)%s)", rx.s, r.s); free(r.s); }
+                else b_putf(&nb, "mochi_num_to_string(%s, 10)", rx.s);
+                t = CT_STR;
+            } else if (strcmp(prop, "toFixed") == 0) {
+                Buf d; b_init(&d); co_num(em, &d, nargs[0]);
+                b_putf(&nb, "mochi_num_to_fixed(%s, (int)%s)", rx.s, d.s); free(d.s);
+                t = CT_STR;
+            } else if (strcmp(prop, "toExponential") == 0) {
+                Buf d; b_init(&d);
+                if (n->nargs > 0) co_num(em, &d, nargs[0]); else b_put(&d, "-1");
+                b_putf(&nb, "mochi_num_to_exponential(%s, (int)%s)", rx.s, d.s); free(d.s);
+                t = CT_STR;
+            } else if (strcmp(prop, "toPrecision") == 0) {
+                Buf d; b_init(&d); co_num(em, &d, nargs[0]);
+                b_putf(&nb, "mochi_num_to_precision(%s, (int)%s)", rx.s, d.s); free(d.s);
+                t = CT_STR;
+            } else if (strcmp(prop, "valueOf") == 0 || strcmp(prop, "toLocaleString") == 0) {
+                if (strcmp(prop, "toLocaleString") == 0) t = CT_STR;
+                b_putf(&nb, "%s", rx.s);
+            } else b_putf(&nb, "%s", rx.s);
+            free(rx.s);
+            free(nargs);
+            return estr(nb.s, t, 0, (t == CT_STR) ? 1 : 0, NULL);
         }
         Buf b; b_init(&b);
         member_base(em, &b, o);

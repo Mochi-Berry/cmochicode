@@ -34,6 +34,29 @@ void arg_has(Emit *em, CmcNode *arg, Buf *out)
    with a single numeric (or two for reduce) ident parameter are supported;
    anything else degrades to a no-op `0` so the generated C still compiles. */
 
+/* A callback body can emit statements of its own: array and object literals are
+ * built as pre-lines, and those reference the per-iteration element variable, so
+ * they must land INSIDE the loop. emit_arr_higher marks the loop-body position
+ * with this marker; this helper splices the captured text in there. */
+#define CMC_BODY_MARK "/*BODY*/"
+static void splice_body(Buf *out, Buf *stmts, Buf *pre) {
+    if ((!stmts->len) && (!pre->len)) return;
+    char *p = out->s ? strstr(out->s, CMC_BODY_MARK) : NULL;
+    if (!p) {  /* no marker: append (still inside the loop) */
+        if (stmts->len) b_put(out, stmts->s);
+        if (pre->len)   b_put(out, pre->s);
+        return;
+    }
+    size_t head = (size_t)(p - out->s);
+    Buf nb; b_init(&nb);
+    b_putn(&nb, out->s, head);
+    if (stmts->len) b_put(&nb, stmts->s);
+    if (pre->len)   b_put(&nb, pre->s);
+    b_put(&nb, out->s + head + strlen(CMC_BODY_MARK));
+    free(out->s);
+    *out = nb;
+}
+
 EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
     if (n->nargs < 1 || n->args[0]->kind != N_ARROW) return estr("0", CT_INT, 0, 0, NULL);
     CmcNode *fn = n->args[0];
@@ -75,6 +98,9 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
     char li[32]; snprintf(li, sizeof li, "__i%d", em->tmp); em->tmp++;
     char ind[16]; for (int i = 0; i < em->indent; i++) ind[i] = ' '; ind[em->indent] = 0;
     Buf out_loop; b_init(&out_loop);
+    /* statements/pre-lines the callback body itself emits (kept inside the loop) */
+    Buf cap_stmts; b_init(&cap_stmts);
+    Buf cap_pre;  b_init(&cap_pre);
     const char *result_name = NULL;
     int result_is_bool = 0;
 
@@ -92,11 +118,14 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
     if (strcmp(prop, "forEach") == 0) {
         b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
         b_putf(&out_loop, elem_init.s, ind, pname, o.code, li);
+        b_put(&out_loop, "/*BODY*/");
         Buf bodys; b_init(&bodys);
         if (body_node) {
-            Buf saved = em->out; em->out = bodys;
+            Buf saved = em->out; Buf sp = em->pre;
+            em->out = bodys; b_init(&em->pre);
             EStr be = emit_expr(em, body_node);
-            em->out = saved;
+            cap_pre = em->pre;
+            em->out = saved; em->pre = sp;
             if (be.type != CT_VOID && be.type != CT_UNDEF) b_putf(&bodys, "%s    (void)(%s);\n", ind, be.code);
         }
         b_put(&out_loop, bodys.s);
@@ -107,11 +136,14 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
         b_putf(&out_loop, "%sdouble %s = %s;\n", ind, res, (strcmp(prop, "every") == 0) ? "1" : "0");
         b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
         b_putf(&out_loop, elem_init.s, ind, pname, o.code, li);
+        b_put(&out_loop, "/*BODY*/");
         Buf bodyc; b_init(&bodyc);
         if (body_node) {
-            Buf saved = em->out; em->out = bodyc;
+            Buf saved = em->out; Buf sp = em->pre;
+            em->out = bodyc; b_init(&em->pre);
             EStr be = emit_expr(em, body_node);
-            em->out = saved;
+            cap_stmts = em->out; cap_pre = em->pre;
+            em->out = saved; em->pre = sp;
             b_put(&bodyc, be.code);
         }
         const char *bc = bodyc.len ? bodyc.s : "0";
@@ -132,9 +164,11 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
         b_putf(&out_loop, elem_init.s, ind, pname, o.code, li);
         Buf bodyc; b_init(&bodyc);
         if (body_node) {
-            Buf saved = em->out; em->out = bodyc;
+            Buf saved = em->out; Buf sp = em->pre;
+            em->out = bodyc; b_init(&em->pre);
             EStr be = emit_expr(em, body_node);
-            em->out = saved;
+            cap_stmts = em->out; cap_pre = em->pre;
+            em->out = saved; em->pre = sp;
             b_put(&bodyc, be.code);
         }
         const char *bc = bodyc.len ? bodyc.s : "0";
@@ -152,6 +186,7 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
             b_putf(&out_loop, "%s    for (size_t %s = %s + 1; %s < (%s)->len; %s++) {\n", ind, j1, i1, j1, o.code, j1);
             b_putf(&out_loop, elem_init.s, ind, pname, o.code, i1);
             b_putf(&out_loop, elem_init.s, ind, pname2, o.code, j1);
+            b_put(&out_loop, "/*BODY*/");
             Buf bodyc; b_init(&bodyc);
             if (body_node) {
                 Buf saved = em->out; em->out = bodyc;
@@ -189,12 +224,15 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
         else          b_putf(&out_loop, "%sfor (size_t %s = (%s)->len - 1; %s-- > 0; ) {\n", ind, li, o.code, li);
         if (str_acc) b_putf(&out_loop, "%s    const char *%s = %s;\n", ind, pname, acc);
         else         b_putf(&out_loop, "%s    double %s = %s;\n", ind, pname, acc);
+        b_put(&out_loop, "/*BODY*/");
         b_putf(&out_loop, elem_init.s, ind, pname2, o.code, li);
         Buf bodyc; b_init(&bodyc);
         if (body_node) {
-            Buf saved = em->out; em->out = bodyc;
+            Buf saved = em->out; Buf sp = em->pre;
+            em->out = bodyc; b_init(&em->pre);
             EStr be = emit_expr(em, body_node);
-            em->out = saved;
+            cap_stmts = em->out; cap_pre = em->pre;
+            em->out = saved; em->pre = sp;
             b_put(&bodyc, be.code);
         }
         if (str_acc) b_putf(&out_loop, "%s    %s = (const char *)(%s);\n", ind, acc, bodyc.len ? bodyc.s : "\"\"");
@@ -205,26 +243,43 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
     } else {
         char outv[32]; snprintf(outv, sizeof outv, "__out%d", em->tmp);
         char acc[32];  snprintf(acc,  sizeof acc,  "__acc%d", em->tmp);
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0) {
+        int idx_param = (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+                         strcmp(prop, "flatMap") == 0);
+        if (idx_param) {
             b_putf(&out_loop, "%smochi_array *%s = mochi_array_new();\n", ind, outv);
             b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
             b_putf(&out_loop, elem_init.s, ind, pname, o.code, li);
+            if (pname2)
+                b_putf(&out_loop, "%s    int %s = (int)%s;\n", ind, pname2, li);
+            b_put(&out_loop, "/*BODY*/");
         } else {
             b_putf(&out_loop, "%sdouble %s = 0;\n", ind, acc);
             b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
             b_putf(&out_loop, "%s    double %s = %s;\n", ind, pname, acc);
+            b_put(&out_loop, "/*BODY*/");
             b_putf(&out_loop, elem_init.s, ind, pname2, o.code, li);
         }
         Buf bodyc; b_init(&bodyc);
         CmcType btype = CT_UNKNOWN;
         if (body_node) {
-            Buf saved = em->out; em->out = bodyc;
+            Buf saved = em->out; Buf sp = em->pre;
+            em->out = bodyc; b_init(&em->pre);
             EStr be = emit_expr(em, body_node);
-            em->out = saved;
+            cap_stmts = em->out; cap_pre = em->pre;
+            em->out = saved; em->pre = sp;
             b_put(&bodyc, be.code);
             btype = be.type;
         }
-        if (strcmp(prop, "map") == 0) {
+        if (strcmp(prop, "flatMap") == 0) {
+            /* the callback returns an array: box it, flatten once after the loop */
+            const char *bcf = bodyc.len ? bodyc.s : "0";
+            if (btype == CT_STR)
+                b_putf(&out_loop, "%s    mochi_array_push(%s, mochi_str((%s)));\n", ind, outv, bcf);
+            else if (btype == CT_ARR)
+                b_putf(&out_loop, "%s    mochi_array_push(%s, mochi_arr_box((%s)));\n", ind, outv, bcf);
+            else
+                b_putf(&out_loop, "%s    mochi_array_push(%s, mochi_num((double)(%s)));\n", ind, outv, bcf);
+        } else if (strcmp(prop, "map") == 0) {
             if (btype == CT_STR)
                 b_putf(&out_loop, "%s    mochi_array_push(%s, mochi_str((%s)));\n", ind, outv, bodyc.len ? bodyc.s : "\"\"");
             else
@@ -236,17 +291,23 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
         }
         b_putf(&out_loop, "%s}\n", ind);
         free(bodyc.s);
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0)
+        if (idx_param)
             result_name = cmc_arena_strndup(em->ctx->arena, outv, strlen(outv));
         else
             result_name = cmc_arena_strndup(em->ctx->arena, acc, strlen(acc));
     }
     free(elem_init.s);
     cmc_env_pop(&em->env);
+    splice_body(&out_loop, &cap_stmts, &cap_pre);
     /* the loop is a statement: push to pre-lines so it precedes the current stmt */
     b_put(&em->pre, out_loop.s);
     free(out_loop.s);
     if (result_name) {
+        if (strcmp(prop, "flatMap") == 0) {
+            char *flat = (char *)malloc(strlen(result_name) + 32);
+            sprintf(flat, "mochi_array_flat(%s)", result_name);
+            return estr(flat, CT_ARR, o.ptr, 0, NULL);
+        }
         if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 || strcmp(prop, "sort") == 0)
             return estr(result_name, CT_ARR, o.ptr, 0, NULL);
         if (result_is_bool) return estr(result_name, CT_BOOL, 0, 0, NULL);

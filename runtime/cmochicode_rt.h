@@ -355,6 +355,91 @@ static inline mochi_array *mochi_array_sort(mochi_array *a) {
     }
     return a;
 }
+/* ---- Number.prototype ---------------------------------------------- */
+/* Small ring buffer: these return `const char *` and getter-callers may make
+ * several calls per printf argument, so a single static would alias. */
+#define MOCHI_NSTR_SLOTS 8
+static char *mochi_nstr_slot(void) {
+    static char bufs[MOCHI_NSTR_SLOTS][96];
+    static int slot = 0;
+    return bufs[slot++ & (MOCHI_NSTR_SLOTS - 1)];
+}
+/* JS Number.prototype.toString(): radix 10 uses the shortest round-trip repr;
+ * radix 2..36 handles integers (the only values JS renders digit-wise). */
+static const char *mochi_num_to_string(double v, int radix) {
+    char *b = mochi_nstr_slot();
+    if (radix == 0 || radix == 10) { snprintf(b, 96, "%g", v); return b; }
+    if (radix < 2 || radix > 36) radix = 10;
+    long long iv = (long long)llround(v);
+    int neg = iv < 0;
+    unsigned long long uv = neg ? (unsigned long long)(-iv) : (unsigned long long)iv;
+    char tmp[72]; int n = 0;
+    if (uv == 0) tmp[n++] = '0';
+    while (uv) { int d = (int)(uv % (unsigned long long)radix); tmp[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); uv /= (unsigned long long)radix; }
+    int p = 0;
+    if (neg) b[p++] = '-';
+    while (n) b[p++] = tmp[--n];
+    b[p] = 0;
+    return b;
+}
+static const char *mochi_num_to_fixed(double v, int digits) {
+    char *b = mochi_nstr_slot();
+    if (digits < 0) digits = 0;
+    if (digits > 20) digits = 20;
+    snprintf(b, 96, "%.*f", digits, v);
+    return b;
+}
+static const char *mochi_num_to_precision(double v, int p) {
+    char *b = mochi_nstr_slot();
+    if (p < 1) p = 1;
+    if (p > 21) p = 21;
+    snprintf(b, 96, "%.*g", p, v);
+    return b;
+}
+/* JS prints exponents without a leading zero (5.0e-1, C gives 5.0e-01) */
+static const char *mochi_num_to_exponential(double v, int digits) {
+    char *b = mochi_nstr_slot();
+    if (digits < 0) digits = 0;
+    if (digits > 17) digits = 17;
+    snprintf(b, 96, "%.*e", digits, v);
+    char *e = strchr(b, 'e');
+    if (!e) return b;
+    char *sig = e + 1;                     /* sign or first digit */
+    int negative = (*sig == '-');
+    if (*sig == '-' || *sig == '+') sig++;
+    while (*sig == '0' && *(sig + 1)) {    /* strip leading zeros, keep one digit */
+        char *q = sig;
+        while (*q) { *q = *(q + 1); q++; }
+    }
+    e[1] = negative ? '-' : '+';           /* the shift already compacted digits */
+    return b;
+}
+static int mochi_num_is_integer(double v) {
+    return (v == v) && (v >= -9007199254740992.0) && (v <= 9007199254740992.0) && (floor(v) == v);
+}
+
+/* ES2023 toSorted/toReversed/with: the copy-on-write family. Unlike sort()
+ * these leave the receiver alone and return a fresh array. */
+static inline mochi_array *mochi_array_to_sorted(const mochi_array *a) {
+    if (!a) return NULL;
+    mochi_array *r = mochi_array_new();
+    for (int i = 0; i < a->len; i++) mochi_array_push(r, a->items[i]);
+    for (int i = 1; i < r->len; i++) {
+        mochi_val v = r->items[i]; int j = i - 1;
+        while (j >= 0 && mochi_val_cmp(r->items[j], v) > 0) { r->items[j+1] = r->items[j]; j--; }
+        r->items[j+1] = v;
+    }
+    return r;
+}
+static inline mochi_array *mochi_array_with(const mochi_array *a, long long idx, mochi_val v) {
+    if (!a) return NULL;
+    mochi_array *r = mochi_array_new();
+    for (int i = 0; i < a->len; i++) mochi_array_push(r, a->items[i]);
+    if (idx < 0) idx += r->len;              /* with(-1, x) == last element */
+    if (idx < 0 || idx >= r->len) return r;  /* out of range: JS throws; we keep the copy */
+    r->items[idx] = v;
+    return r;
+}
 static inline mochi_array *mochi_array_fill(mochi_array *a, mochi_val v, int s, int e) {
     int n = a->len;
     if (s < 0) s = n + s; if (s < 0) s = 0;

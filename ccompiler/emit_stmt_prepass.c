@@ -57,8 +57,16 @@ void uninit_resolve(Emit *em, CmcNode *s) {
         /* a conditional assign (??=, &&=, ||=) does NOT guarantee the variable
          * gets a new value, so it must not refine a null/undefined-initialised
          * variable into a numeric type — the nullish-ness has to survive. */
-        s->lhs->op != TK_NULLISHEQ && s->lhs->op != TK_ANDEQ && s->lhs->op != TK_OREQ)
-        uninit_set(em, s->lhs->lhs->name, cmc_type_of(em->ctx, &em->env, s->lhs->rhs));
+        s->lhs->op != TK_NULLISHEQ && s->lhs->op != TK_ANDEQ && s->lhs->op != TK_OREQ) {
+        /* `a = b = 3`: a chained assignment types EVERY target on the chain, so
+         * walking it keeps b from staying CT_UNKNOWN (which prints garbage). */
+        CmcNode *asg = s->lhs;
+        while (asg && asg->kind == N_ASSIGN && asg->lhs && asg->lhs->kind == N_IDENT &&
+               asg->rhs && asg->op != TK_NULLISHEQ && asg->op != TK_ANDEQ && asg->op != TK_OREQ) {
+            uninit_set(em, asg->lhs->name, cmc_type_of(em->ctx, &em->env, asg->rhs));
+            asg = asg->rhs;
+        }
+    }
     switch (s->kind) {
         case N_IF:  uninit_resolve(em, s->cons); uninit_resolve(em, s->alt); break;
         case N_WHILE: case N_DOWHILE: uninit_resolve(em, s->stmt); break;

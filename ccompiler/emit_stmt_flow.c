@@ -89,26 +89,57 @@ void emit_for(Emit *em, CmcNode *n) {
      * re-parsing the source. */
     b_put(&head, "// @mochi.hint: hot_loop\n");
     b_put(&head, "for (");
-    if (n->init) {
-        if (n->init->kind == N_VAR) {
-            CmcNode *d = n->init->stmts[0];
+    /* `for (let i=0, j=4; ...)`: C has no room for a second typed declarator in
+     * the for-init, and JS scopes both variables to the loop. Declare them all
+     * in a scope block immediately before the loop instead. */
+    int scope_opened = 0;
+    if (n->init && n->init->kind == N_VAR && n->init->nstmts > 1) {
+        for (int di = 0; di < n->init->nstmts; di++) {
+            CmcNode *d = n->init->stmts[di];
+            CmcType dt = CT_DOUBLE;
+            Buf iv; b_init(&iv);
             if (d->rhs) {
                 EStr e = emit_expr(em, d->rhs);
-                CmcType t = e.type;
-                if (t == CT_UNDEF || t == CT_UNKNOWN) t = CT_INT;
-                cmc_env_decl(&em->env, d->lhs->name, t, SYM_LOCAL);
-                Buf r; b_init(&r);
-                if (t == CT_STR) co_str(em, &r, e);
-                else if (t == CT_BOOL) co_bool(em, &r, e);
-                else co_num(em, &r, e);
-                char *vd = vol_decl_type(em, d->lhs->name, t, NULL);
-                b_putf(&head, "%s %s = %s; ", vd ? vd : cmc_type_name(t), d->lhs->name, r.s);
-                free(vd); free(r.s);
-            } else {
-                cmc_env_decl(&em->env, d->lhs->name, CT_DOUBLE, SYM_LOCAL);
-                char *ve = vol_decl_type(em, d->lhs->name, CT_DOUBLE, NULL);
-                b_putf(&head, "%s %s = 0; ", ve ? ve : "double", d->lhs->name);
-                free(ve);
+                dt = e.type;
+                if (dt == CT_UNDEF || dt == CT_UNKNOWN) dt = CT_INT;
+                if (dt == CT_STR) co_str(em, &iv, e);
+                else if (dt == CT_BOOL) co_bool(em, &iv, e);
+                else co_num(em, &iv, e);
+            } else b_put(&iv, "0");
+            cmc_env_decl(&em->env, d->lhs->name, dt, SYM_LOCAL);
+            char *vd = vol_decl_type(em, d->lhs->name, dt, NULL);
+            e_linef(em, "%s %s = %s;", vd ? vd : cmc_type_name(dt), d->lhs->name, iv.s);
+            free(vd); free(iv.s);
+        }
+        e_line(em, "{");
+        scope_opened = 1;
+    }
+    if (n->init) {
+        if (n->init->kind == N_VAR && !scope_opened) {
+            /* `for (let i=0, j=4; ...)` — every declarator is a loop var */
+            for (int di = 0; di < n->init->nstmts; di++) {
+                CmcNode *d = n->init->stmts[di];
+                if (d->rhs) {
+                    EStr e = emit_expr(em, d->rhs);
+                    CmcType t = e.type;
+                    if (t == CT_UNDEF || t == CT_UNKNOWN) t = CT_INT;
+                    cmc_env_decl(&em->env, d->lhs->name, t, SYM_LOCAL);
+                    Buf r; b_init(&r);
+                    if (t == CT_STR) co_str(em, &r, e);
+                    else if (t == CT_BOOL) co_bool(em, &r, e);
+                    else co_num(em, &r, e);
+                    /* only the FIRST declarator may carry a storage qualifier:
+                     * C allows one, so `volatile int i=0, j=4;` is the 2nd-decl
+                     * form (no repeat). */
+                    char *vd = (di == 0) ? vol_decl_type(em, d->lhs->name, t, NULL) : NULL;
+                    b_putf(&head, "%s %s = %s; ", vd ? vd : cmc_type_name(t), d->lhs->name, r.s);
+                    free(vd); free(r.s);
+                } else {
+                    cmc_env_decl(&em->env, d->lhs->name, CT_DOUBLE, SYM_LOCAL);
+                    char *ve = (di == 0) ? vol_decl_type(em, d->lhs->name, CT_DOUBLE, NULL) : NULL;
+                    b_putf(&head, "%s %s = 0; ", ve ? ve : "double", d->lhs->name);
+                    free(ve);
+                }
             }
         } else {
             EStr e = emit_expr(em, n->init);
@@ -145,7 +176,21 @@ void emit_for(Emit *em, CmcNode *n) {
     b_put(&head, "; ");
     if (n->update && !defer_update) {
         /* for-update: the value is discarded, so i++/i-- lower to i += 1 directly */
-        if (n->update->kind == N_UPDATE && n->update->lhs->kind == N_IDENT) {
+        if (n->update->kind == N_SEQ) {
+            /* comma update: `i++, j--` -> both statements in the head */
+            for (int ui = 0; ui < n->update->nstmts; ui++) {
+                CmcNode *part = n->update->stmts[ui];
+                if (ui) b_put(&head, ", ");
+                if (part->kind == N_UPDATE && part->lhs->kind == N_IDENT) {
+                    CmcSym *s = cmc_env_lookup(&em->env, part->lhs->name);
+                    const char *t = s ? s->cname : part->lhs->name;
+                    b_putf(&head, "%s %s= 1", t, part->op > 0 ? "+" : "-");
+                } else {
+                    EStr u = emit_expr(em, part);
+                    b_put(&head, u.code);
+                }
+            }
+        } else if (n->update->kind == N_UPDATE && n->update->lhs->kind == N_IDENT) {
             CmcSym *s = cmc_env_lookup(&em->env, n->update->lhs->name);
             const char *t = s ? s->cname : n->update->lhs->name;
             b_putf(&head, "%s %s= 1", t, n->update->op > 0 ? "+" : "-");
@@ -195,6 +240,7 @@ void emit_for(Emit *em, CmcNode *n) {
     }
     em->indent--;
     e_line(em, "}");
+    if (scope_opened) e_line(em, "}");
     if (cellvar) em->ref_n--;
     /* the tier notice goes here: after the loop, once per entry, with the
      * statically known trip count. Cost on the hot path: nothing. */
@@ -205,8 +251,19 @@ void emit_for(Emit *em, CmcNode *n) {
 void emit_forof(Emit *em, CmcNode *n) {
     EStr arr = emit_expr(em, n->test);
     flush_pre(em);
-    cmc_env_decl(&em->env, n->left->name, CT_MOCHI_VAL, SYM_LOCAL);
     const char *idx = tmp_name(em, "i");
+    if (arr.type == CT_STR) {
+        /* a string iterates its UTF-8 chars as single-char strings */
+        cmc_env_decl(&em->env, n->left->name, CT_STR, SYM_LOCAL);
+        e_linef(em, "for (size_t %s = 0; %s < strlen(%s); %s++) {", idx, idx, arr.code, idx);
+        em->indent++;
+        e_linef(em, "const char *%s = mochi_str_at(%s, (int)%s);", n->left->name, arr.code, idx);
+        emit_stmt(em, n->stmt);
+        em->indent--;
+        e_line(em, "}");
+        return;
+    }
+    cmc_env_decl(&em->env, n->left->name, CT_MOCHI_VAL, SYM_LOCAL);
     e_linef(em, "for (size_t %s = 0; %s < (%s)->len; %s++) {", idx, idx, arr.code, idx);
     em->indent++;
     e_linef(em, "mochi_val %s = (%s)->items[%s];", n->left->name, arr.code, idx);
