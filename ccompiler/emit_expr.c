@@ -7,6 +7,10 @@
  * undefined is false) even though both are falsy bottom values. */
 static int expr_has_nullish(CmcNode *n);
 static int expr_param_nullish(CmcNode *n, const char *name);
+/* destructuring-param helpers (defined near emit_function; used by the call
+ * emitter too, which is compiled earlier in this file) */
+static int param_is_pattern(CmcNode *p);
+static const char *param_shape_at(CmcNode *fn, int i);
 static int cmc_js_kind(CmcType t) {
     switch (t) {
     case CT_INT: case CT_INT64: case CT_DOUBLE: return 0;   /* number */
@@ -19,6 +23,46 @@ static int cmc_js_kind(CmcType t) {
     }
 }
 
+
+/* True when `mshape` is `want`'s shape or the shape of one of `want`'s base
+   classes. Class methods are registered in the method table under the shape
+   of the class that DECLARES them; a call on a derived instance must walk
+   the base chain or the member lookup falls through to `obj->prop(...)` on a
+   struct that has no such member. */
+static int shape_is_same_or_base(Emit *em, const char *want, const char *mshape) {
+    if (!want || !mshape) return 0;
+    if (!strcmp(want, mshape)) return 1;
+    /* Base-class names to start the walk from: a registered class whose
+     * struct is `want` (post-registration, e.g. call sites in main), or the
+     * class currently being emitted (its cl_* entry does not exist until the
+     * method pass finishes). */
+    const char *start[2];
+    int ns = 0;
+    for (int ci = 0; ci < em->cl_n; ci++)
+        if (em->cl_struct[ci] && !strcmp(em->cl_struct[ci], want) && em->cl_base[ci]) {
+            start[ns++] = em->cl_base[ci];
+            break;
+        }
+    if (ns == 0 && em->cur_class && em->cur_class->obj && em->cur_class->obj->kind == N_IDENT) {
+        CmcSym *ths = cmc_env_lookup(&em->env, "this");
+        if (ths && ths->struct_name && !strcmp(ths->struct_name, want))
+            start[ns++] = em->cur_class->obj->name;
+    }
+    for (int si = 0; si < ns; si++) {
+        const char *base = start[si];
+        for (int depth = 0; depth < 16 && base && *base; depth++) {
+            const char *bshape = NULL, *gbase = NULL;
+            for (int ci = 0; ci < em->cl_n; ci++)
+                if (em->cl_name[ci] && !strcmp(em->cl_name[ci], base)) {
+                    bshape = em->cl_struct[ci]; gbase = em->cl_base[ci]; break;
+                }
+            if (!bshape) break;
+            if (!strcmp(bshape, mshape)) return 1;
+            base = gbase;
+        }
+    }
+    return 0;
+}
 
 EStr emit_literal(Emit *em, CmcNode *n) {
     Buf b; b_init(&b);
@@ -39,8 +83,8 @@ EStr emit_literal(Emit *em, CmcNode *n) {
                 Buf pb; b_init(&pb); c_lit_n(&pb, n->str, n->str_len ? n->str_len : strlen(n->str));
                 Buf fb; b_init(&fb); c_lit(&fb, flags);
                 b_putf(&b, "mochi_regex_box(%s, %s)", pb.s, fb.s);
-                                free(pb.s); free(fb.s);
-                                return estr(b.s, CT_MOCHI_VAL, 0, 0, "RegExp");
+                free(pb.s); free(fb.s);
+                return estr(b.s, CT_OBJ, 0, 0, "RegExp");
             }
             c_lit_n(&b, n->str, n->str_len ? n->str_len : strlen(n->str)); return estr(b.s, CT_STR, 0, 1, NULL);
         case N_BOOL: return estr(n->boolval ? "1" : "0", CT_BOOL, 0, 0, NULL);
@@ -197,36 +241,25 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
         }
     if (o.type == CT_MOCHI_VAL && strcmp(prop, "length") == 0) {
             Buf b; b_init(&b);
-            b_putf(&b, "mochi_val_length(%s)", o.code);
-            return estr(b.s, CT_INT, 0, 0, NULL);
+            b_putf(&b, "mochi_val_get(%s, \"length\")", o.code);
+            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
         }
     if (o.type == CT_MOCHI_VAL) {
-            Buf b; b_init(&b);
-            Buf k; b_init(&k); c_lit(&k, prop);
-            b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
-            free(k.s);
-            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
-        }
-        /* A typed array/string read of any property other than `length` is a
-         * METHOD VALUE: `a.map` must box the method (typeof "function") and an
-         * unknown key must be undefined. Letting it fall through to the struct
-         * path silently folded the read to a number, so `a.nope === undefined`
-         * answered false and `a.map` threw "not a function". The boxed method is
-         * UNBOUND - `a.map.call(b, ...)` binds `this` at call time like JS. */
-        if ((o.type == CT_ARR || o.type == CT_STR) && strcmp(prop, "length") != 0) {
-            Buf b; b_init(&b);
-            if (o.type == CT_ARR)
-                b_putf(&b, "mochi_method_value(mochi_arr_box(%s), \"%s\")", o.code, prop);
-            else
-                b_putf(&b, "mochi_method_value(mochi_str(%s), \"%s\")", o.code, prop);
-            return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
-        }
-        if (o.struct_name) {
+        Buf b; b_init(&b);
+        Buf k; b_init(&k); c_lit(&k, prop);
+        b_putf(&b, "mochi_val_get(%s, %s)", o.code, k.s);
+        free(k.s);
+        return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
+    }
+    if (o.struct_name) {
         for (int mi = 0; mi < em->m_n; mi++) {
-            if (em->m_is_getter[mi] && strcmp(em->m_shape[mi], o.struct_name) == 0 &&
+            if (em->m_is_getter[mi] && em->m_shape[mi] && shape_is_same_or_base(em, o.struct_name, em->m_shape[mi]) &&
                 strcmp(em->m_field[mi], prop) == 0) {
                 Buf gb; b_init(&gb);
-                b_putf(&gb, "%s(%s)", em->m_fn[mi], o.code);
+                if (strcmp(em->m_shape[mi], o.struct_name) != 0)
+                    b_putf(&gb, "%s((struct %s *)%s)", em->m_fn[mi], em->m_shape[mi], o.code);
+                else
+                    b_putf(&gb, "%s(%s)", em->m_fn[mi], o.code);
                 return estr(gb.s, em->m_ret[mi], 0, 0,
                             em->m_ret[mi] == CT_OBJ ? em->m_shape[mi] : NULL);
             }
@@ -262,24 +295,39 @@ EStr emit_member_field(Emit *em, EStr o, CmcNode *obj_node, const char *prop, in
             ? cmc_struct_field_shape(o.struct_name, fkey) : NULL;
         /* optional chaining `user?.id`: yield 0/NULL instead of crashing */
         if (optional) {
-            Buf w; b_init(&w);
-            if (t == CT_STR || t == CT_ARR || t == CT_OBJ)
-                b_putf(&w, "(%s != NULL ? %s : NULL)", o.code, b.s);
-            else b_putf(&w, "(%s != NULL ? %s : 0)", o.code, b.s);
-            free(b.s);
-            return estr(w.s, t, 0,
-                        t == CT_STR || t == CT_ARR || t == CT_OBJ ? 1 : 0, inner_sn);
-        }
+                    Buf w; b_init(&w);
+                    if (t == CT_STR || t == CT_ARR || t == CT_OBJ)
+                        b_putf(&w, "(%s != NULL ? %s : NULL)", o.code, b.s);
+                    else if (t == CT_MOCHI_VAL)
+                        b_putf(&w, "(%s != NULL ? %s : mochi_undef())", o.code, b.s);
+                    else b_putf(&w, "(%s != NULL ? %s : 0)", o.code, b.s);
+                    free(b.s);
+                    return estr(w.s, t, 0,
+                                t == CT_STR || t == CT_ARR || t == CT_OBJ ? 1 : 0, inner_sn);
+                }
         /* object/array fields hold POINTERS: member_base must use `->` */
         return estr(b.s, t, 0, (t == CT_OBJ || t == CT_ARR) ? 1 : 0, inner_sn);
     }
     /* numeric receiver: a double is not a struct, so `x.toFixed` cannot be a
-         * field. Number.prototype methods are served by the runtime instead. */
-        if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
-                && prop && !strcmp(prop, "toFixed")) {
-            return estr("mochi_fn_box_n(mochi_num_tofixed_shim, NULL, \"toFixed\")",
-                              CT_MOCHI_VAL, 0, 0, NULL);
-        }
+             * field. Number.prototype methods are served by the runtime instead. */
+            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                    && prop && !strcmp(prop, "toFixed")) {
+                return estr("mochi_fn_box_n(mochi_num_tofixed_shim, NULL, \"toFixed\")",
+                                  CT_MOCHI_VAL, 0, 0, NULL);
+            }
+            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                    && prop && !strcmp(prop, "toString")) {
+                return estr("mochi_fn_box_n(mochi_num_tostring_shim, NULL, \"toString\")",
+                                  CT_MOCHI_VAL, 0, 0, NULL);
+            }
+            /* Primitive numeric receiver: only Number.prototype methods exist.
+             * Any OTHER property read is undefined in JS. The previous
+             * fallback emitted `<num>->field` (C error) for `.length` and a
+             * folded `0` under `typeof`; both must be `mochi_undef()`. */
+            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64
+                    || o.type == CT_BOOL) && prop) {
+                return estr("mochi_undef()", CT_MOCHI_VAL, 0, 0, NULL);
+            }
         Buf b; b_init(&b);
         member_base(em, &b, o);
         b_put(&b, cmc_field_ident(prop));
@@ -375,8 +423,11 @@ void cmc_emit_json_helper(Emit *em, const char *sn) {
         if (!fn) break;
         const char *ft = cmc_struct_field_type_n(sn, f);
         CmcType fk = cmc_struct_field_kind(sn, fn);
+        int is_mval = ft && strcmp(ft, "mochi_val") == 0;
+        if (!is_mval) {
         b_putf(&g, "    if (!first) off += snprintf(buf + off, sizeof buf - off, \",\"); first = 0;\n");
         b_putf(&g, "    off += snprintf(buf + off, sizeof buf - off, \"\\\"%s\\\":\", \"%s\");\n", fn, fn);
+        }
         if (ft && strncmp(ft, "struct ", 7) == 0) {
             const char *st = ft + 7;
             char inner[64]; int ii = 0;
@@ -396,13 +447,22 @@ void cmc_emit_json_helper(Emit *em, const char *sn) {
         }
         else if (ft && strcmp(ft, "double") == 0)
             b_putf(&g, "    off += snprintf(buf + off, sizeof buf - off, \"%%s\", mochi_fmt_num_js(o->%s));\n", fn);
+        else if (is_mval) {
+            /* mochi_val field: JSON.stringify omits function and undefined values */
+            b_putf(&g, "    if (mochi_is_fn(o->%s) || mochi_val_is_undef(o->%s)) { /* omit */ }\n", fn, fn);
+            b_putf(&g, "    else {\n");
+            b_putf(&g, "        if (!first) off += snprintf(buf + off, sizeof buf - off, \",\"); first = 0;\n");
+            b_putf(&g, "        off += snprintf(buf + off, sizeof buf - off, \"\\\"%s\\\":\", \"%s\");\n", fn, fn);
+            b_putf(&g, "        off += snprintf(buf + off, sizeof buf - off, \"%%s\", mochi_val_json(o->%s));\n", fn);
+            b_putf(&g, "    }\n");
+        }
         else
             b_putf(&g, "    off += snprintf(buf + off, sizeof buf - off, \"%%s\", mochi_val_json(o->%s));\n", fn);
     }
     if (cmc_dk_is(sn)) {
         b_put(&g, "    for (MochiMapEntry *e = o->extra ? o->extra->head : NULL; e; e = e->next) {\n");
         b_put(&g, "        if (!first) off += snprintf(buf + off, sizeof buf - off, \",\"); first = 0;\n");
-        b_put(&g, "        off += snprintf(buf + off, sizeof buf - off, \"%s:%s\", mochi_val_json(mochi_str(e->key)), mochi_val_json(e->val));\n");
+        b_put(&g, "        off += snprintf(buf + off, sizeof buf - off, \"%%s:%%s\", e->key, mochi_val_json(e->val));\n");
         b_put(&g, "    }\n");
     }
     b_put(&g, "    snprintf(buf + off, sizeof buf - off, \"}\");\n");
@@ -425,7 +485,12 @@ void ensure_keys_helpers(Emit *em, const char *sn) {
     for (int f = 0; f < 64; f++) {
         const char *fn = cmc_struct_field_name_n(sn, f);
         if (!fn) break;
-        b_putf(&g, "    mochi_array_push(k, mochi_str(\"%s\"));\n", fn);
+        /* a field widened to mochi_val can be "deleted" (set to undef); a
+         * deleted key must disappear from Object.keys, like node */
+        if (cmc_struct_field_kind(sn, fn) == CT_MOCHI_VAL)
+            b_putf(&g, "    if (!mochi_val_is_nullish(o->%s)) mochi_array_push(k, mochi_str(\"%s\"));\n", fn, fn);
+        else
+            b_putf(&g, "    mochi_array_push(k, mochi_str(\"%s\"));\n", fn);
     }
     if (cmc_dk_is(sn))
         b_put(&g, "    for (MochiMapEntry *e = o->extra ? o->extra->head : NULL; e; e = e->next)\n"
@@ -451,7 +516,10 @@ void ensure_keys_helpers(Emit *em, const char *sn) {
         if (!fn) break;
         Buf rhs; b_init(&rhs); b_putf(&rhs, "o->%s", fn);
         char *bx = dk_box(cmc_struct_field_kind(sn, fn), rhs.s);
-        b_putf(&g, "    mochi_array_push(v, %s);\n", bx);
+        if (cmc_struct_field_kind(sn, fn) == CT_MOCHI_VAL)
+            b_putf(&g, "    if (!mochi_val_is_nullish(o->%s)) mochi_array_push(v, %s);\n", fn, bx);
+        else
+            b_putf(&g, "    mochi_array_push(v, %s);\n", bx);
         free(bx); free(rhs.s);
     }
     if (cmc_dk_is(sn))
@@ -466,8 +534,12 @@ void ensure_keys_helpers(Emit *em, const char *sn) {
         if (!fn) break;
         Buf rhs; b_init(&rhs); b_putf(&rhs, "o->%s", fn);
         char *bx = dk_box(cmc_struct_field_kind(sn, fn), rhs.s);
-        b_putf(&g, "    { mochi_array *pair = mochi_array_new(); mochi_array_push(pair, mochi_str(\"%s\")); "
-                   "mochi_array_push(pair, %s); mochi_array_push(e, mochi_arr_box(pair)); }\n", fn, bx);
+        if (cmc_struct_field_kind(sn, fn) == CT_MOCHI_VAL)
+            b_putf(&g, "    if (!mochi_val_is_nullish(o->%s)) { mochi_array *pair = mochi_array_new(); mochi_array_push(pair, mochi_str(\"%s\")); "
+                       "mochi_array_push(pair, %s); mochi_array_push(e, mochi_arr_box(pair)); }\n", fn, fn, bx);
+        else
+            b_putf(&g, "    { mochi_array *pair = mochi_array_new(); mochi_array_push(pair, mochi_str(\"%s\")); "
+                       "mochi_array_push(pair, %s); mochi_array_push(e, mochi_arr_box(pair)); }\n", fn, bx);
         free(bx); free(rhs.s);
     }
     if (cmc_dk_is(sn))
@@ -1012,7 +1084,7 @@ static void emit_member_assign(Emit *em, Buf *b, EStr o, const char *prop, EStr 
     if (o.struct_name) {
         for (int mi = 0; mi < em->m_n; mi++) {
             if (!em->m_is_setter[mi] || !em->m_shape[mi] || !em->m_fn[mi]) continue;
-            if (strcmp(em->m_shape[mi], o.struct_name) != 0) continue;
+            if (!shape_is_same_or_base(em, o.struct_name, em->m_shape[mi])) continue;
             if (strcmp(em->m_field[mi], prop) != 0) continue;
             Buf rv; b_init(&rv);
             CmcType srt = em->m_ret[mi];
@@ -1020,7 +1092,10 @@ static void emit_member_assign(Emit *em, Buf *b, EStr o, const char *prop, EStr 
             else if (srt == CT_MOCHI_VAL || srt == CT_OBJ || srt == CT_ARR) co_box(&rv, r);
             else if (srt == CT_BOOL) co_bool(em, &rv, r);
             else co_num(em, &rv, r);
-            b_putf(b, "%s(%s, %s)", em->m_fn[mi], o.code, rv.s);
+            if (strcmp(em->m_shape[mi], o.struct_name) != 0)
+                b_putf(b, "%s((struct %s *)%s, %s)", em->m_fn[mi], em->m_shape[mi], o.code, rv.s);
+            else
+                b_putf(b, "%s(%s, %s)", em->m_fn[mi], o.code, rv.s);
             free(rv.s);
             return;
         }
@@ -1214,9 +1289,49 @@ EStr emit_assign(Emit *em, CmcNode *n) {
         return estr(b.s, t, r.escapes, r.ptr, s ? s->struct_name : NULL);
     }
     if (n->lhs->kind == N_MEMBER) {
-        CmcNode *m = n->lhs;
-        EStr o = emit_expr(em, m->obj);
-        if ((o.struct_name && !strcmp(o.struct_name, "CmcModule")) || o.type == CT_MOCHI_VAL) {
+            CmcNode *m = n->lhs;
+            EStr o = emit_expr(em, m->obj);
+            /* Compound assignment to a member is a READ-MODIFY-WRITE: without this
+             * the op is dropped and `o.n += 1` overwrites the field with 1. */
+            if (n->op != TK_EQ && !m->computed && m->prop && m->prop->kind == N_IDENT) {
+                EStr cur = emit_member_field(em, o, m->obj, m->prop->name, 0);
+                CmcType ct = (cur.type == CT_UNKNOWN || cur.type == CT_NULL ||
+                              cur.type == CT_UNDEF) ? CT_DOUBLE : cur.type;
+                if (ct == CT_STR || ct == CT_MOCHI_VAL || cmc_is_numeric(ct)) {
+                    Buf rv; b_init(&rv);
+                    if (ct == CT_STR && n->op == TK_PLUSEQ) co_str(em, &rv, r);
+                                    else if (ct == CT_MOCHI_VAL) co_box(&rv, r);
+                                    else co_num(em, &rv, r);
+                    Buf val; b_init(&val);
+                    if (ct == CT_STR && n->op == TK_PLUSEQ) {
+                        b_putf(&val, "mochi_concat(%s, %s)", cur.code, rv.s);
+                    } else if (ct == CT_MOCHI_VAL) {
+                        if (n->op == TK_PLUSEQ)
+                            b_putf(&val, "mochi_dyn_add(%s, %s)", cur.code, rv.s);
+                        else if (n->op == TK_OROREQ)
+                            b_putf(&val, "(mochi_val_bool(%s) ? (%s) : (%s))", cur.code, cur.code, rv.s);
+                        else if (n->op == TK_ANDANDEQ)
+                            b_putf(&val, "(mochi_val_bool(%s) ? (%s) : (%s))", cur.code, rv.s, cur.code);
+                        else if (n->op == TK_NULLISHEQ)
+                            b_putf(&val, "(mochi_val_is_nullish(%s) ? (%s) : (%s))", cur.code, rv.s, cur.code);
+                        else
+                            b_putf(&val, "mochi_dyn_add(%s, %s)", cur.code, rv.s);
+                    } else {
+                        const char *cop = n->op == TK_MINUSEQ ? "-" : n->op == TK_STAREQ ? "*" :
+                                          n->op == TK_SLASHEQ ? "/" : n->op == TK_PERCENTEQ ? "%" :
+                                          n->op == TK_ANDEQ ? "&" : n->op == TK_OREQ ? "|" :
+                                          n->op == TK_XOREQ ? "^" : "+";
+                        b_putf(&val, "(%s %s %s)", cur.code, cop, rv.s);
+                    }
+                    free(rv.s);
+                    CmcType vt = (ct == CT_STR) ? CT_STR
+                                : (ct == CT_MOCHI_VAL) ? CT_MOCHI_VAL : ct;
+                    emit_member_assign(em, &b, o, m->prop->name, estr(val.s, vt, 0, 0, NULL));
+                    free(val.s);
+                    return estr(b.s, vt, 0, 0, NULL);
+                }
+            }
+            if ((o.struct_name && !strcmp(o.struct_name, "CmcModule")) || o.type == CT_MOCHI_VAL) {
             Buf key, val; b_init(&key); b_init(&val);
             if (m->computed) {
                 const char *k = kfold(em, m->prop);
@@ -1507,6 +1622,22 @@ EStr emit_object(Emit *em, CmcNode *n) {
                     b_putf(&asg, "%s->%s = %s->%s;", obj, fn, vals[i].code, fn);
                 e_preline(em, asg.s);
                 free(asg.s);
+                /* mirror into the object adapter too: the struct field alone is
+                 * invisible to the boxed read path (mochi_val_json /
+                 * mochi_val_get on a boxed struct), which is how `{...base}` sees
+                 * the base's copied fields. */
+                Buf ak; b_init(&ak); c_lit(&ak, fn);
+                Buf av; b_init(&av);
+                if (ft && strcmp(ft, "const char *") == 0)
+                    b_putf(&av, "mochi_str(%s->%s)", vals[i].code, fn);
+                else if (ft && strcmp(ft, "mochi_val") == 0)
+                    b_putf(&av, "%s->%s", vals[i].code, fn);
+                else
+                    b_putf(&av, "mochi_num((double)(%s->%s))", vals[i].code, fn);
+                Buf aset; b_init(&aset);
+                b_putf(&aset, "mochi_obj_adapter_set(%s, %s, %s);", obj, ak.s, av.s);
+                e_preline(em, aset.s);
+                free(aset.s); free(av.s); free(ak.s);
             }
             continue;
         }
@@ -1540,7 +1671,10 @@ EStr emit_object(Emit *em, CmcNode *n) {
                                  * lets a method read an enclosing local. The arrow lifter binds no
                                  * `this`, so a plain method body that uses `this` stays unsupported
                                  * (documented gap); accessors go through emit_objmethod_lift instead. */
+                                const char *save_msn = em->method_sn;
+                                em->method_sn = sn;
                                 EStr fe = emit_expr(em, pr->value);
+                                em->method_sn = save_msn;
                                 /* emit_arrow returns a box expression `mochi_fn_box_n(__shim_FN,
                                  * NULL, "FN")` — extract FN so call sites invoke the C function
                                  * directly rather than calling the box value. */
@@ -1564,6 +1698,7 @@ EStr emit_object(Emit *em, CmcNode *n) {
                 em->m_fn[em->m_n] = feC;
                 em->m_node[em->m_n] = pr->value;
                 em->m_guarded[em->m_n] = 1; /* arrow lifted w/ has_X guards */
+                em->m_is_method[em->m_n] = pr->value->is_method || pr->value->kind == N_FUNC;
                                 em->m_nparams[em->m_n] = pr->value->nparams;
                                 CmcType mrt = fn_return_type(pr->value);
                                 em->m_ret[em->m_n] = mrt == CT_VOID ? CT_INT : mrt;
@@ -1943,6 +2078,10 @@ static const char *capt_lvalue(Emit *em, const char *name) {
 }
 
 EStr emit_arrow(Emit *em, CmcNode *n) {
+    /* a shorthand method { m(){} }: bind `this` to the receiver via a typed cast
+     * on the runtime slot, so `this.v` becomes a static struct field access. */
+    const char *msn = em->method_sn;
+    em->method_sn = NULL;
     /* the enclosing function's capture set: a name it captured must be read
      * through ITS env at this boxing site (nested closures). */
     const char *enc_up = em->cur_up;
@@ -1985,11 +2124,24 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
             pname[i] = n->params[i]->lhs->name; pdef[i] = n->params[i]->rhs;
             pt[i] = cmc_type_of(em->ctx, &em->env, pdef[i]);
             if (pt[i] == CT_UNKNOWN || pt[i] == CT_VOID) pt[i] = CT_DOUBLE;
-        } else { pname[i] = "p"; pdef[i] = NULL; pt[i] = CT_DOUBLE; }
+        } else {
+            /* destructuring params on ARROWS are handled by the dedicated
+             * function emitter only: this path cannot bind pattern leaves. */
+            if (param_is_pattern(n->params[i]) && !em->dry)
+                            fprintf(stderr, "cmochi:%d:%d: warning: arrow destructuring parameter "
+                                            "is not supported (leaves bound to undefined)\n",
+                                    n->params[i]->line, n->params[i]->col);
+            pname[i] = "p"; pdef[i] = NULL; pt[i] = CT_DOUBLE;
+        }
     }
     /* block-bodied arrows: infer the return type from their return statements
      * (fn_return_type knows that returning a function means CT_MOCHI_VAL) */
-    CmcType ret = n->is_expr_body ? cmc_type_of(em->ctx, &em->env, n->body) : fn_return_type(n);
+    /* an arrow that RETURNS a function (currying: `a => b => a+b`) has no static
+     * return type - a numeric inference would truncate the returned boxed
+     * function to a double and the outer call would lose the callee. */
+    CmcType ret = n->is_expr_body && (n->body->kind == N_ARROW || n->body->kind == N_FUNC)
+        ? CT_MOCHI_VAL
+        : (n->is_expr_body ? cmc_type_of(em->ctx, &em->env, n->body) : fn_return_type(n));
     if (ret == CT_UNKNOWN || ret == CT_VOID) ret = CT_INT;
 
     /* closure capture: names used in the body that come from an enclosing
@@ -2055,6 +2207,22 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
     em->pre = bodypre;
     cmc_env_push(&em->env, em->ctx->arena);
         capture_ref_prepass(em, n);   /* register shared cells for closure-captured let/var */
+        const char *m_this_name = NULL;
+        if (msn) {
+            /* method receiver: `this` is the runtime slot cast to the receiver's
+             * struct, so `this.v` reads/writes the struct field directly (a
+             * dynamic mochi_val_set on a struct is a no-op and would silently
+             * drop `this.v = x`). */
+            Buf tb; b_init(&tb);
+            b_putf(&tb, "((struct %s *)mochi_this().p)", msn);
+            m_this_name = cmc_arena_strndup(em->ctx->arena, tb.s, tb.len);
+            free(tb.s);
+            CmcSym *ts = cmc_env_decl(&em->env, "this", CT_OBJ, SYM_PARAM);
+            ts->cname = (const char *)m_this_name;
+            ts->struct_name = msn;
+        }
+        const char *save_this2 = em->this_name;
+        if (m_this_name) em->this_name = m_this_name;
         /* signature: bool has_X, <type> X for EVERY param (nullish guard). */
     Buf sig; b_init(&sig);
     b_putf(&sig, "static %s %s(", cmc_type_name(ret), fnname);
@@ -2111,18 +2279,29 @@ EStr emit_arrow(Emit *em, CmcNode *n) {
         free(dv.s);
     }
     if (n->is_expr_body) {
-        EStr e = emit_expr(em, n->body);
-        Buf r; b_init(&r);
-        if (ret == CT_STR) co_str(em, &r, e);
-        else if (ret == CT_MOCHI_VAL && e.type != CT_ARR && e.type != CT_OBJ) co_box(&r, e);
-        else if (cmc_is_numeric(ret)) co_num(em, &r, e);
-        else b_put(&r, e.code);
-        flush_pre(em);
-        e_linef(em, "return %s;", r.s);
-        free(r.s);
-    } else {
+            EStr e = emit_expr(em, n->body);
+            if (e.type == CT_VOID) {
+                /* concise body is a void-returning call (e.g. `x => arr.push(x)`):
+                 * `return <void>` is a C error, so run it for effect + return the
+                 * JS-shaped default (usually the arrow's result is unused). */
+                flush_pre(em);
+                e_linef(em, "%s;", e.code);
+                e_linef(em, "return %s;", ret == CT_STR ? "NULL"
+                                        : (ret == CT_MOCHI_VAL) ? "mochi_null()" : "0");
+            } else {
+            Buf r; b_init(&r);
+            if (ret == CT_STR) co_str(em, &r, e);
+            else if (ret == CT_MOCHI_VAL && e.type != CT_ARR && e.type != CT_OBJ) co_box(&r, e);
+            else if (cmc_is_numeric(ret)) co_num(em, &r, e);
+            else b_put(&r, e.code);
+            flush_pre(em);
+            e_linef(em, "return %s;", r.s);
+            free(r.s);
+            }
+        } else {
         emit_stmt(em, n->body);
     }
+    em->this_name = save_this2;
     em->indent--;
     e_line(em, "}");
     em->top_level = save_top;
@@ -2327,7 +2506,21 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
         else if (as && as->type == CT_MOCHI_VAL) et = CT_MOCHI_VAL;
     }
     if (cmc_is_val_code(o.code) || et == CT_OBJ ||
-        arr_elem_member_use(n->args[0]->body, pname, pname2)) et = CT_MOCHI_VAL;
+            arr_elem_member_use(n->args[0]->body, pname, pname2)) et = CT_MOCHI_VAL;
+        /* String.split().filter(...) / .map(...): the receiver is a temporary whose
+         * element type (always string) leaves no symbol to look up, and the numeric
+         * default would coerce every element to 0. The receiver may be the .split()
+         * CALL itself (N_CALL) or a member wrapping it. */
+        if (et == CT_DOUBLE && n->obj) {
+            /* `"a,b".split(",").filter(...)`: n->obj = the .filter member, whose
+             * receiver is the .split() CALL, whose callee is the .split member. */
+            CmcNode *memb = n->obj;
+            if (memb && memb->kind == N_MEMBER) memb = memb->obj;
+            if (memb && memb->kind == N_CALL) memb = memb->obj;
+            if (memb && memb->kind == N_MEMBER && !memb->computed &&
+                memb->prop && memb->prop->kind == N_IDENT && !strcmp(memb->prop->name, "split"))
+                et = CT_STR;
+        }
     if (et == CT_UNKNOWN || et == CT_VOID || et == CT_NULL || et == CT_UNDEF) et = CT_DOUBLE;
     Buf elem_init; b_init(&elem_init);
     b_put(&elem_init, "%s    ");
@@ -2451,14 +2644,19 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
             em->out = saved; em->pre = savedpre;
             free(scopepre.s);
             bodyexpr = be.code ? be.code : "0";
+            Buf pred; b_init(&pred);
+            EStr pe; pe.code = (char *)bodyexpr; pe.type = be.type; pe.escapes = 0; pe.ptr = 0; pe.struct_name = NULL;
+            co_bool(em, &pred, pe);
+            const char *pex = pred.s;
             if (strcmp(prop, "some") == 0)
-                b_putf(&bodyc, "%s    if (%s) { %s = 1; break; }\n", ind, bodyexpr, res);
+                b_putf(&bodyc, "%s    if (%s) { %s = 1; break; }\n", ind, pex, res);
             else if (strcmp(prop, "every") == 0)
-                b_putf(&bodyc, "%s    if (!(%s)) { %s = 0; break; }\n", ind, bodyexpr, res);
+                b_putf(&bodyc, "%s    if (!(%s)) { %s = 0; break; }\n", ind, pex, res);
             else if (strcmp(prop, "find") == 0)
-                            b_putf(&bodyc, "%s    if (%s) { %s = %s; break; }\n", ind, bodyexpr, res, pname);
+                            b_putf(&bodyc, "%s    if (%s) { %s = %s; break; }\n", ind, pex, res, pname);
                         else  /* findIndex returns the position, not the element */
-                            b_putf(&bodyc, "%s    if (%s) { %s = (double)%s; break; }\n", ind, bodyexpr, res, li);
+                            b_putf(&bodyc, "%s    if (%s) { %s = (double)%s; break; }\n", ind, pex, res, li);
+            free(pred.s);
         }
         b_put(&out_loop, bodyc.s);
         b_putf(&out_loop, "%s}\n", ind);
@@ -2469,8 +2667,9 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
                     result_is_mochi = 1;   /* the found element is a tagged value */
     } else {
         char outv[32]; snprintf(outv, sizeof outv, "__out%d", em->tmp);
-        char acc[32];  snprintf(acc,  sizeof acc,  "__acc%d", em->tmp);
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0) {
+                char acc[32];  snprintf(acc,  sizeof acc,  "__acc%d", em->tmp);
+                if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+                    strcmp(prop, "flatMap") == 0) {
             b_putf(&out_loop, "%smochi_array *%s = mochi_array_new();\n", ind, outv);
             b_putf(&out_loop, "%sfor (size_t %s = 0; %s < (%s)->len; %s++) {\n", ind, li, li, o.code, li);
             b_putf(&out_loop, elem_init.s, ind, pname, o.code, li);
@@ -2520,15 +2719,34 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
                 b_putf(&bodyc, "%s    mochi_array_push(%s, %s);\n", ind, outv, bodyexpr);
             else
                 b_putf(&bodyc, "%s    mochi_array_push(%s, mochi_num((double)(%s)));\n", ind, outv, bodyexpr);
+        } else if (strcmp(prop, "flatMap") == 0) {
+            /* JS flatMap: each callback result that is an array is spliced in
+             * one level (not wrapped as a single element like `map`). */
+            if (btype == CT_ARR) {
+                char fb[32]; snprintf(fb, sizeof fb, "__fm%d", em->tmp); em->tmp++;
+                b_putf(&bodyc, "%s    mochi_array *%s = (%s);\n", ind, fb, bodyexpr);
+                b_putf(&bodyc, "%s    for (size_t __fk = 0; __fk < %s->len; __fk++) mochi_array_push(%s, %s->items[__fk]);\n",
+                        ind, fb, outv, fb);
+            } else if (btype == CT_STR)
+                b_putf(&bodyc, "%s    mochi_array_push(%s, mochi_str((%s)));\n", ind, outv, bodyexpr);
+            else if (btype == CT_MOCHI_VAL || cmc_is_val_code(bodyexpr))
+                b_putf(&bodyc, "%s    mochi_array_push(%s, %s);\n", ind, outv, bodyexpr);
+            else
+                b_putf(&bodyc, "%s    mochi_array_push(%s, mochi_num((double)(%s)));\n", ind, outv, bodyexpr);
         } else if (strcmp(prop, "filter") == 0) {
-            b_putf(&bodyc, "%s    if (%s) mochi_array_push(%s, (%s)->items[%s]);\n", ind, bodyexpr, outv, o.code, li);
+                    Buf pred; b_init(&pred);
+                    EStr pe; pe.code = (char *)bodyexpr; pe.type = btype; pe.escapes = 0; pe.ptr = 0; pe.struct_name = bstruct;
+                    co_bool(em, &pred, pe);
+                    b_putf(&bodyc, "%s    if (%s) mochi_array_push(%s, (%s)->items[%s]);\n", ind, pred.s, outv, o.code, li);
+                    free(pred.s);
         } else {
             b_putf(&bodyc, "%s    %s = (%s);\n", ind, acc, bodyexpr);
         }
         b_put(&out_loop, bodyc.s);
         b_putf(&out_loop, "%s}\n", ind);
         free(bodyc.s);
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0)
+        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+            strcmp(prop, "flatMap") == 0)
             result_name = cmc_arena_strndup(em->ctx->arena, outv, strlen(outv));
         else {
             result_name = cmc_arena_strndup(em->ctx->arena, acc, strlen(acc));
@@ -2543,7 +2761,8 @@ EStr emit_arr_higher(Emit *em, CmcNode *n, const char *prop, EStr o) {
     b_put(&em->pre, out_loop.s);
     free(out_loop.s);
     if (result_name) {
-        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0)
+        if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
+            strcmp(prop, "flatMap") == 0)
             return estr(result_name, CT_ARR, 0, 1, NULL);
         if (result_is_bool) return estr(result_name, CT_BOOL, 0, 0, NULL);
         if (result_is_mochi) return estr(result_name, CT_MOCHI_VAL, 0, 0, NULL);
@@ -2880,6 +3099,14 @@ EStr emit_call(Emit *em, CmcNode *n) {
         } else if (strcmp(nm, "Number") == 0) { co_num(em, &b, args[0]); t = CT_DOUBLE; }
         else if (strcmp(nm, "String") == 0) { co_str(em, &b, args[0]); t = CT_STR; }
         else if (strcmp(nm, "Boolean") == 0) { co_bool(em, &b, args[0]); t = CT_BOOL; }
+        else if (strcmp(nm, "Symbol") == 0) {
+            if (n->nargs >= 1) {
+                Buf s2; b_init(&s2);
+                co_str(em, &s2, args[0]);
+                b_putf(&b, "mochi_symbol_new(%s)", s2.s); free(s2.s);
+            } else b_putf(&b, "mochi_symbol_new(\"\")");
+            t = CT_MOCHI_VAL;
+        }
         else if (strcmp(nm, "isNaN") == 0) { Buf c; b_init(&c); co_num(em, &c, args[0]); b_putf(&b, "isnan((double)(%s))", c.s); free(c.s); t = CT_BOOL; }
         else if (strcmp(nm, "callOnce") == 0 && n->nargs >= 3 &&
                  n->args[0]->kind == N_STR && n->args[1]->kind == N_STR &&
@@ -3053,8 +3280,7 @@ EStr emit_call(Emit *em, CmcNode *n) {
                             /* arity is runtime: read position i, bounds-guarded */
                             emit_cargs_arg(&b, cargs, i, pt2);
                         } else if (i < n->nargs) {
-                            const char *psh2 = (fn && i < fn->nparams && fn->params[i] && fn->params[i]->kind == N_IDENT)
-                                ? cmc_param_shape(fn->fname, fn->params[i]->name) : NULL;
+                            const char *psh2 = param_shape_at(fn, i);
                             if (pt2 == CT_MOCHI_VAL) {
                                 if (args[i].type == CT_MOCHI_VAL) b_put(&b, args[i].code);
                                 else { Buf bx; b_init(&bx); co_box(&bx, args[i]); b_put(&b, bx.s); free(bx.s); }
@@ -3071,11 +3297,24 @@ EStr emit_call(Emit *em, CmcNode *n) {
                 /* record call-site types so later passes type params from use */
                 if (fn) for (int i = 0; i < n->nargs && i < fn->nparams; i++) {
                     if (n->args[i]->is_spread) continue; /* `f(...xs)` passes elements, not xs */
-                    if (!fn->params[i] || fn->params[i]->kind != N_IDENT) continue;
+                    if (!fn->params[i]) continue;
+                    /* a destructuring param has no JS name: it is recorded
+                     * under the synthetic ABI slot name __pp<i> */
+                    CmcNode *pp = fn->params[i];
+                    if (pp->kind == N_ASSIGN) pp = pp->lhs;
+                    const char *pname = NULL;
+                    char synth[16];
+                    if (pp->kind == N_IDENT) pname = pp->name;
+                    else if (pp->kind == N_DESTRUCT_OBJ || pp->kind == N_DESTRUCT_ARR) {
+                                            snprintf(synth, sizeof synth, "__pp%d", i);
+                                            /* must outlive this stack frame: the registry keeps the pointer */
+                                            pname = cmc_arena_strndup(em->ctx->arena, synth, strlen(synth));
+                                        }
+                    if (!pname) continue;
                     if (args[i].type == CT_OBJ && args[i].struct_name)
-                        cmc_record_param_shape(fn->fname, fn->params[i]->name, args[i].struct_name);
+                        cmc_record_param_shape(fn->fname, pname, args[i].struct_name);
                     else
-                        cmc_record_param_type(fn->fname, fn->params[i]->name, args[i].type);
+                        cmc_record_param_type(fn->fname, pname, args[i].type);
                 }
                 if (fn && fn->kind == N_ARROW && arrow_captures(em, fn)) {
                     if (b.len && b.s[b.len - 1] != '(') b_put(&b, ", ");
@@ -3248,21 +3487,65 @@ EStr emit_call(Emit *em, CmcNode *n) {
                         return estr(b.s, CT_BOOL, 0, 0, NULL);
                     }
                     if (strcmp(prop, "from") == 0) {
+                        /* JS: Array.from(arrayLike[, mapFn]). Fast paths:
+                         *   - static object shape with a `length` field: a counted
+                         *     loop (element = undefined — index fields are not
+                         *     addressable at runtime), mapFn applied when given.
+                         *   - anything boxed / CT_ARR / CT_STR: runtime helper
+                         *     mochi_from_arraylike (handles arrays, strings,
+                         *     no-fn vs mapFn).
+                         * Anything else: warn (once, not on the dry passes) and
+                         * emit an empty array so downstream code still links. */
                         EStr a = emit_expr(em, n->args[0]);
-                        if (a.type == CT_ARR || a.type == CT_MOCHI_VAL) {
-                            Buf b; b_init(&b);
-                            const char *ac = (a.type == CT_ARR) ? a.code : NULL;
-                            if (!ac) {
-                                Buf ab; b_init(&ab);
-                                b_putf(&ab, "mochi_arr_or_empty(%s)", a.code);
-                                ac = cmc_arena_strndup(em->ctx->arena, ab.s, strlen(ab.s));
-                                free(ab.s);
+                        EStr fa = (n->nargs >= 2)
+                            ? emit_expr(em, n->args[1])
+                            : estr("mochi_undef()", CT_MOCHI_VAL, 0, 0, NULL);
+                        if (a.type == CT_OBJ && a.struct_name &&
+                            cmc_struct_field_kind(a.struct_name, "length") != CT_UNKNOWN) {
+                            const char *rv = tmp_name(em, "__fromr");
+                            const char *fv = tmp_name(em, "__fromfn");
+                            const char *iv = tmp_name(em, "__fromi");
+                            const char *nv = tmp_name(em, "__fromn");
+                            char buf[640];
+                            Buf lb; b_init(&lb); member_base(em, &lb, a);
+                            b_put(&lb, cmc_field_ident("length"));
+                            snprintf(buf, sizeof buf, "mochi_array *%s = mochi_array_new();", rv);
+                            e_preline(em, buf);
+                            snprintf(buf, sizeof buf, "mochi_val %s = mochi_undef();", fv);
+                            e_preline(em, buf);
+                            if (n->nargs >= 2) {
+                                snprintf(buf, sizeof buf, "%s = %s;", fv, fa.code);
+                                e_preline(em, buf);
                             }
-                            b_putf(&b, "mochi_array_slice(%s, 0, (%s)->len)", ac, ac);
+                            snprintf(buf, sizeof buf, "int %s = (int)(%s);", nv, lb.s);
+                            e_preline(em, buf); free(lb.s);
+                            snprintf(buf, sizeof buf, "for (int %s = 0; %s < %s; %s++) {", iv, iv, nv, iv);
+                            e_preline(em, buf);
+                            e_preline(em, "  mochi_val el = mochi_undef();");
+                            snprintf(buf, sizeof buf,
+                                     "  if ((%s).t != 6) el = mochi_invoke(%s, mochi_undef(), 2, (mochi_val[]){ el, mochi_num((double)%s) });",
+                                     fv, fv, iv);
+                            e_preline(em, buf);
+                            snprintf(buf, sizeof buf, "  mochi_array_push(%s, el);", rv);
+                            e_preline(em, buf);
+                            e_preline(em, "}");
+                            return estr(rv, CT_ARR, 0, 1, NULL);
+                        }
+                        if (a.type == CT_ARR || a.type == CT_MOCHI_VAL || a.type == CT_STR) {
+                            Buf b; b_init(&b);
+                            if (a.type == CT_ARR) b_putf(&b, "mochi_arr_box(%s)", a.code);
+                            else if (a.type == CT_STR) b_putf(&b, "mochi_str(%s)", a.code);
+                            else b_put(&b, a.code);
+                            Buf fa2; b_init(&fa2);
+                            b_put(&fa2, b.s); free(b.s);
+                            b_init(&b);
+                            b_putf(&b, "mochi_from_arraylike(%s, %s)", fa2.s, fa.code);
+                            free(fa2.s);
                             return estr(b.s, CT_ARR, 0, 1, NULL);
                         }
-                        fprintf(stderr, "cmochi: warning: Array.from over this value is unsupported\n");
-                        return estr("0", CT_UNKNOWN, 0, 0, NULL);
+                        if (!em->dry)
+                            fprintf(stderr, "cmochi: warning: Array.from over this value is unsupported\n");
+                        return estr("mochi_array_new()", CT_ARR, 0, 1, NULL);
                     }
                 }
                 /* process.stdout.write(x): print without trailing newline */
@@ -3342,35 +3625,6 @@ EStr emit_call(Emit *em, CmcNode *n) {
                                             Buf kb; b_init(&kb);
                                             b_putf(&kb, "mochi_array_entries(%s)", a.code);
                                             return estr(kb.s, CT_ARR, 0, 1, NULL);
-                                        }
-                                    }
-                                }
-                                /* Object.defineProperty(o, key, {value: v}) — data
-                                 * descriptor on a statically-shaped object. The shape's
-                                 * generated _set helper writes the key into the overflow
-                                 * map (visible to %s_get reads and the JSON formatter),
-                                 * matching JS for data descriptors. Accessor descriptors
-                                 * ({get}) are not lowered here — still a DIFF. */
-                                if (m->obj && m->obj->kind == N_IDENT && m->obj->name &&
-                                    !strcmp(m->obj->name, "Object") && !strcmp(prop, "defineProperty") &&
-                                    n->nargs == 3) {
-                                    const char *key = kfold(em, n->args[1]);
-                                    CmcNode *desc = n->args[2];
-                                    if (key && desc && desc->kind == N_OBJ) {
-                                        EStr tgt = emit_expr(em, n->args[0]);
-                                        if (tgt.type == CT_OBJ && tgt.struct_name) {
-                                            for (int pi = 0; pi < desc->nprops; pi++) {
-                                                if (!desc->props[pi].key || desc->props[pi].spread) continue;
-                                                if (strcmp(desc->props[pi].key, "value") != 0) continue;
-                                                EStr v = emit_expr(em, desc->props[pi].value);
-                                                Buf b; b_init(&b);
-                                                char *bv = dk_box(v.type, v.code);
-                                                ensure_dk_helpers(em, tgt.struct_name);
-                                                b_putf(&b, "(%s_set(%s, \"%s\", %s), mochi_obj_box(%s))",
-                                                       tgt.struct_name, tgt.code, key, bv, tgt.code);
-                                                free(bv);
-                                                return estr(b.s, CT_MOCHI_VAL, 0, 0, NULL);
-                                            }
                                         }
                                     }
                                 }
@@ -3508,10 +3762,25 @@ EStr emit_call(Emit *em, CmcNode *n) {
                             b_put(&dg, ab.s); free(ab.s);
                         } else b_put(&dg, "0");
                         Buf b; b_init(&b);
-                        b_putf(&b, "mochi_num_fixed(%s, (int)(%s))", nb.s, dg.s);
-                        free(nb.s); free(dg.s);
-                        return estr(b.s, CT_STR, 0, 1, NULL);
-                    }
+                                                b_putf(&b, "mochi_num_fixed(%s, (int)(%s))", nb.s, dg.s);
+                                                free(nb.s); free(dg.s);
+                                                return estr(b.s, CT_STR, 0, 1, NULL);
+                                            }
+                                            /* numeric receiver + Number.prototype.toString(radix) */
+                                            if ((o.type == CT_DOUBLE || o.type == CT_INT || o.type == CT_INT64)
+                                                        && strcmp(prop, "toString") == 0) {
+                                                Buf nb; b_init(&nb); co_num(em, &nb, o);
+                                                Buf rd; b_init(&rd);
+                                                if (n->nargs > 0) {
+                                                    EStr a = emit_expr(em, n->args[0]);
+                                                    Buf ab; b_init(&ab); co_num(em, &ab, a);
+                                                    b_put(&rd, ab.s); free(ab.s);
+                                                } else b_put(&rd, "10");
+                                                Buf b; b_init(&b);
+                                                b_putf(&b, "mochi_num_tostring_radix(%s, (int)(%s))", nb.s, rd.s);
+                                                free(nb.s); free(rd.s);
+                                                return estr(b.s, CT_STR, 0, 1, NULL);
+                                            }
         if (o.type == CT_STR && n->nargs >= 2 && strcmp(prop, "replace") == 0) {
                     EStr pat = emit_expr(em, n->args[0]);
                     EStr rep = emit_expr(em, n->args[1]);
@@ -3573,17 +3842,20 @@ EStr emit_call(Emit *em, CmcNode *n) {
             (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
              strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
              strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
-                          strcmp(prop, "find") == 0 || strcmp(prop, "findIndex") == 0)) {
+                          strcmp(prop, "find") == 0 || strcmp(prop, "findIndex") == 0 || strcmp(prop, "flatMap") == 0)) {
                          return emit_arr_higher(em, n, prop, o);
                     }
                     /* object shorthand method call: inline the lifted static fn */
                     if (o.struct_name) {
                         for (int mi = 0; mi < em->m_n; mi++) {
-                if (strcmp(em->m_shape[mi], o.struct_name) == 0 && strcmp(em->m_field[mi], prop) == 0) {
+                if (em->m_shape[mi] && shape_is_same_or_base(em, o.struct_name, em->m_shape[mi]) && strcmp(em->m_field[mi], prop) == 0) {
                     Buf mb; b_init(&mb);
                     if (!em->m_guarded[mi]) {
                         /* class method: `this` (the object) is the first argument */
-                        b_putf(&mb, "%s(%s", em->m_fn[mi], o.code);
+                        if (strcmp(em->m_shape[mi], o.struct_name) != 0)
+                            b_putf(&mb, "%s((struct %s *)%s", em->m_fn[mi], em->m_shape[mi], o.code);
+                        else
+                            b_putf(&mb, "%s(%s", em->m_fn[mi], o.code);
                         int mspread = has_call_spread(n);
                         const char *mcargs = NULL;
                         if (mspread) {
@@ -3639,6 +3911,22 @@ EStr emit_call(Emit *em, CmcNode *n) {
                         }
                     }
                     b_put(&mb, ")");
+                    if (em->m_is_method[mi]) {
+                        /* shorthand `m(){}`: bind `this` = receiver for the call. The
+                         * direct `__shim_fn(...)` path bypasses mochi_val_call_method,
+                         * so without this push/pop `mochi_this()` inside the body reads
+                         * an unset slot and `this.v` is undefined. Only push for real
+                         * methods (dynamic this); a true arrow keeps lexical this. */
+                        CmcType mrt = em->m_ret[mi] == CT_VOID ? CT_INT : em->m_ret[mi];
+                        const char *ct = cmc_type_name(mrt);
+                        Buf wb; b_init(&wb);
+                        b_putf(&wb, "({ mochi_push_this(mochi_obj_box(%s)); %s __cmc_m = %s; mochi_pop_this(); __cmc_m; })",
+                               o.code ? o.code : "0", ct, mb.s);
+                        free(mb.s);
+                        EStr r = estr(wb.s, mrt, 0, 0,
+                                      em->m_ret[mi] == CT_OBJ ? em->m_shape[mi] : NULL);
+                        return r;
+                    }
                     EStr r = estr(mb.s, em->m_ret[mi] == CT_VOID ? CT_INT : em->m_ret[mi], 0, 0,
                                   em->m_ret[mi] == CT_OBJ ? em->m_shape[mi] : NULL);
                     return r;
@@ -3870,10 +4158,10 @@ EStr emit_call(Emit *em, CmcNode *n) {
                 b_putf(&b, "mochi_array_reverse(%s)", o.code);
                 t = CT_ARR;
             } else if (strcmp(prop, "map") == 0 || strcmp(prop, "filter") == 0 ||
-                       strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
-                       strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
-                       strcmp(prop, "find") == 0) {
-                EStr r = emit_arr_higher(em, n, prop, o);
+                                   strcmp(prop, "reduce") == 0 || strcmp(prop, "forEach") == 0 ||
+                                   strcmp(prop, "some") == 0 || strcmp(prop, "every") == 0 ||
+                                   strcmp(prop, "find") == 0 || strcmp(prop, "flatMap") == 0) {
+                            EStr r = emit_arr_higher(em, n, prop, o);
                 free(args);
                 return r;
             } else b_putf(&b, "0");
@@ -4251,7 +4539,25 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
 
 /* ---------------------- function declaration emission ---------------------- */
 
- void emit_function(Emit *em, CmcNode *fn) {
+ /* A destructuring param slot (`function f({a, ...r})`) has no JS name, so it
+ * gets a synthetic ABI name __pp<i>; its shape is recorded under that name. */
+static int param_is_pattern(CmcNode *p) {
+    if (p && p->kind == N_ASSIGN) p = p->lhs;
+    return p && (p->kind == N_DESTRUCT_OBJ || p->kind == N_DESTRUCT_ARR);
+}
+static const char *param_shape_at(CmcNode *fn, int i) {
+    if (!fn || i < 0 || i >= fn->nparams || !fn->params[i]) return NULL;
+    CmcNode *p = fn->params[i];
+    if (p->kind == N_ASSIGN) p = p->lhs;
+    if (p->kind == N_IDENT) return cmc_param_shape(fn->fname, p->name);
+    if (p->kind == N_DESTRUCT_OBJ || p->kind == N_DESTRUCT_ARR) {
+            char buf[16]; snprintf(buf, sizeof buf, "__pp%d", i);
+            return cmc_param_shape(fn->fname, buf);
+        }
+    return NULL;
+}
+
+void emit_function(Emit *em, CmcNode *fn) {
     int isgen = fn && fn->is_generator;
     CmcType ret = isgen ? CT_MOCHI_VAL : fn_return_type(fn);
     if (ret == CT_VOID) ret = CT_INT;
@@ -4262,6 +4568,13 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
             const char *psh = cmc_param_shape(fn->fname, fn->params[i]->name);
             CmcType ct = cmc_param_type(fn->fname, fn->params[i]->name);
             pt[i] = psh ? CT_OBJ : (ct != CT_UNKNOWN ? ct : infer_param_type_lite(em, fn, fn->params[i]->name));
+        } else if (param_is_pattern(fn->params[i])) {
+            /* destructuring param: struct when a call site revealed a shape,
+             * else boxed mochi_val — but ONLY for real patterns: an
+             * `x = default` ident param keeps CT_DOUBLE, its default is
+             * applied as a number assignment in the prologue */
+            const char *psh = param_shape_at(fn, i);
+            pt[i] = psh ? CT_OBJ : CT_MOCHI_VAL;
         } else pt[i] = CT_DOUBLE;
     }
     vol_pass(em, fn->body);
@@ -4269,8 +4582,8 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
     capture_ref_prepass(em, fn);   /* register shared cells for closure-captured let/var */
     Buf sig; b_init(&sig);
     const char *hot = em->ctx->aot_hints ? "MOCHI_HOT " : "";
-    if (rshape) b_putf(&sig, "static %sstruct %s * %s(", hot, rshape, fn->fname);
-    else b_putf(&sig, "static %s%s %s(", hot, cmc_type_name(ret), fn->fname);
+    if (rshape) b_putf(&sig, "static %sstruct %s * %s(", hot, rshape, cmc_c_ident(fn->fname));
+    else b_putf(&sig, "static %s%s %s(", hot, cmc_type_name(ret), cmc_c_ident(fn->fname));
     for (int i = 0; i < fn->nparams; i++) {
         if (i) b_put(&sig, ", ");
         if (fn->params[i]->is_rest && fn->params[i]->kind == N_IDENT) {
@@ -4285,6 +4598,19 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
             } else {
                 b_putf(&sig, "%s %s", cmc_type_name(pt[i]), fn->params[i]->name);
                 cmc_env_decl(&em->env, fn->params[i]->name, pt[i], SYM_PARAM);
+            }
+        } else if (param_is_pattern(fn->params[i])) {
+            /* destructuring param: ABI slot __pp<i>, typed struct when call
+             * sites revealed a shape, else a boxed mochi_val */
+            char pn[16]; snprintf(pn, sizeof pn, "__pp%d", i);
+            const char *psh = param_shape_at(fn, i);
+            if (psh) {
+                b_putf(&sig, "struct %s *%s", psh, pn);
+                CmcSym *ps = cmc_env_decl(&em->env, pn, CT_OBJ, SYM_PARAM);
+                ps->struct_name = psh;
+            } else {
+                b_putf(&sig, "mochi_val %s", pn);
+                cmc_env_decl(&em->env, pn, CT_MOCHI_VAL, SYM_PARAM);
             }
         } else b_put(&sig, "double p");
     }
@@ -4307,17 +4633,39 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
             CmcSym *asym = cmc_env_decl(&em->env, "arguments", CT_MOCHI_VAL, SYM_LOCAL);
             asym->cname = "__cmc_arguments";
         }
-        /* declare shared reference-count cells for closure-captured let/var
-         * (the capture_ref_prepass ones — the for-head loop cells are already
-         * declared by the loop emitter, so filter on the __cmc_rc_ prefix) */
-        for (int i = 0; i < em->ref_n; i++)
-            if (em->ref_name[i] && em->ref_cell[i] &&
-                strncmp(em->ref_cell[i], "__cmc_rc_", 9) == 0) {
-                CmcSym *cs = cmc_env_lookup(&em->env, em->ref_name[i]);
-                const char *tn = cs ? cmc_type_name(cs->type) : "int";
-                e_linef(em, "%s *%s = (%s *)CMC_ALLOC(sizeof(%s)); *%s = 0;",
-                        tn, em->ref_cell[i], tn, tn, em->ref_cell[i]);
+        /* destructuring params: apply the `= default`, then bind the pattern
+         * leaves from the ABI slot (struct-typed reads when the shape is known,
+         * dynamic reads otherwise) */
+        for (int i = 0; i < fn->nparams; i++) {
+            if (!param_is_pattern(fn->params[i])) continue;
+            CmcNode *p = fn->params[i];
+            CmcNode *pat = p, *def = NULL;
+            if (p->kind == N_ASSIGN) { pat = p->lhs; def = p->rhs; }
+            if (!pat) continue;
+            char pn[16]; snprintf(pn, sizeof pn, "__pp%d", i);
+            const char *psh = param_shape_at(fn, i);
+            if (def) {
+                EStr dv = emit_expr(em, def);
+                flush_pre(em);
+                if (psh) {
+                    if (dv.struct_name && !strcmp(dv.struct_name, psh))
+                        e_linef(em, "if (!%s) %s = %s;", pn, pn, dv.code);
+                    else
+                        /* a default with a different shape (`= {}`): zero-construct
+                         * the param-typed struct (fields default like JS) */
+                        e_linef(em, "if (!%s) { struct %s *__dv = (struct %s *)CMC_ALLOC(sizeof(struct %s)); %s = __dv; }",
+                                pn, psh, psh, psh, pn);
+                } else {
+                    Buf db; b_init(&db); co_box(&db, dv);
+                    e_linef(em, "if (mochi_val_is_undef(%s)) %s = %s;", pn, pn, db.s);
+                    free(db.s);
+                }
             }
+            if (psh)
+                emit_destruct_from(em, pat, estr(pn, CT_OBJ, 0, 0, psh));
+            else
+                emit_destruct_from(em, pat, estr(pn, CT_MOCHI_VAL, 0, 0, NULL));
+        }
         int save_top = em->top_level;
         em->top_level = 0;
         const char *save_gen = em->gen_values;
@@ -4346,8 +4694,8 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
     {
         Buf sh; b_init(&sh);
         /* forward decl so the shim can call the (later-defined) function */
-        if (rshape) b_putf(&sh, "static struct %s * %s(", rshape, fn->fname);
-        else b_putf(&sh, "static %s %s(", cmc_type_name(ret == CT_VOID ? CT_INT : ret), fn->fname);
+        if (rshape) b_putf(&sh, "static struct %s * %s(", rshape, cmc_c_ident(fn->fname));
+        else b_putf(&sh, "static %s %s(", cmc_type_name(ret == CT_VOID ? CT_INT : ret), cmc_c_ident(fn->fname));
         for (int i = 0; i < fn->nparams; i++) {
             if (i) b_put(&sh, ", ");
             if (fn->params[i]->is_rest && fn->params[i]->kind == N_IDENT)
@@ -4356,20 +4704,21 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
                 const char *psh = cmc_param_shape(fn->fname, fn->params[i]->name);
                 if (psh) b_putf(&sh, "struct %s * %s", psh, fn->params[i]->name);
                 else b_putf(&sh, "%s %s", cmc_type_name(pt[i]), fn->params[i]->name);
+            } else if (param_is_pattern(fn->params[i])) {
+                char pn[16]; snprintf(pn, sizeof pn, "__pp%d", i);
+                const char *psh = param_shape_at(fn, i);
+                if (psh) b_putf(&sh, "struct %s *%s", psh, pn);
+                else b_putf(&sh, "mochi_val %s", pn);
             } else b_put(&sh, "double p");
         }
-        if (uses_args) {
-            if (fn->nparams > 0) b_put(&sh, ", ");
-            b_put(&sh, "int __cmc_argc, mochi_val *__cmc_argv");
-        }
         b_put(&sh, ");\n");
-        b_putf(&sh, "static mochi_val __shim_%s(int argc, mochi_val *argv, void *env) {\n", fn->fname);
+        b_putf(&sh, "static mochi_val __shim_%s(int argc, mochi_val *argv, void *env) {\n", cmc_c_ident(fn->fname));
         b_put(&sh, "    (void)argc; (void)env;\n");
         b_put(&sh, "    ");
         if (rshape) b_putf(&sh, "struct %s *", rshape);
         else if (ret == CT_VOID) b_putf(&sh, "int");
         else b_putf(&sh, "%s", cmc_type_name(ret));
-        b_putf(&sh, " __r = %s(", fn->fname);
+        b_putf(&sh, " __r = %s(", cmc_c_ident(fn->fname));
         for (int i = 0; i < fn->nparams; i++) {
             if (i) b_put(&sh, ", ");
             const char *pn = (fn->params[i]->kind == N_IDENT) ? fn->params[i]->name : "p";
@@ -4380,11 +4729,10 @@ CmcType infer_param_type_lite(Emit *em, CmcNode *fn, const char *pname) {
             } else if (pt[i] == CT_ARR) {
                 b_putf(&sh, "(argc > %d ? mochi_arr_or_empty(argv[%d]) : NULL)", i, i);
             } else if (pt[i] == CT_OBJ) {
-                const char *psh = (fn->params[i]->kind == N_IDENT)
-                    ? cmc_param_shape(fn->fname, pn) : NULL;
-                b_putf(&sh, "(argc > %d && argv[%d].p ? (struct %s *)argv[%d].p : NULL)",
-                       i, i, psh ? psh : "CmcStruct_1", i);
-            } else if (pt[i] == CT_MOCHI_VAL) {
+                            const char *psh = param_shape_at(fn, i);
+                            b_putf(&sh, "(argc > %d && argv[%d].p ? (struct %s *)argv[%d].p : NULL)",
+                                   i, i, psh ? psh : "CmcStruct_1", i);
+                        } else if (pt[i] == CT_MOCHI_VAL) {
                 b_putf(&sh, "(argc > %d ? argv[%d] : mochi_undef())", i, i);
             } else if (pt[i] == CT_BOOL) {
                 b_putf(&sh, "(argc > %d ? mochi_val_bool(argv[%d]) : 0)", i, i);

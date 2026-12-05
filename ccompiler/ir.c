@@ -96,7 +96,7 @@ CmcSym *cmc_env_decl(CmcEnv *env, const char *name, CmcType type, CmcSymKind kin
         /* file-scope symbols get the collision-safe C name; a block-scope local
          * may legally shadow libc inside its own function, so it keeps the plain
          * JS name (which is also what every local lookup expects). */
-        sym->cname = (kind == SYM_GLOBAL) ? cmc_c_ident(name) : name;
+        sym->cname = (kind == SYM_GLOBAL || kind == SYM_FUNC) ? cmc_c_ident(name) : name;
     sym->type = type;
     sym->kind = kind;
     return sym;
@@ -513,11 +513,11 @@ void cmc_record_param_shape(const char *fn, const char *param, const char *sname
         }
     if (g_param_shapes_n < 64) {
         g_param_shapes[g_param_shapes_n].fn = fn;
-        g_param_shapes[g_param_shapes_n].param = param;
-        g_param_shapes[g_param_shapes_n].sname = sname;
-        g_param_shapes[g_param_shapes_n].type = CT_OBJ;
-        g_param_shapes_n++;
-    }
+            g_param_shapes[g_param_shapes_n].param = param;
+            g_param_shapes[g_param_shapes_n].sname = sname;
+            g_param_shapes[g_param_shapes_n].type = CT_OBJ;
+            g_param_shapes_n++;
+        }
 }
 const char *cmc_param_shape(const char *fn, const char *param) {
     if (!fn || !param) return NULL;
@@ -703,13 +703,8 @@ CmcType cmc_type_of(CmcCtx *ctx, CmcEnv *env, CmcNode *n) {
                     }
             const char *prop = n->prop ? n->prop->name : "";
             if (ot == CT_ARR && strcmp(prop, "length") == 0) return CT_INT;
-                        if (ot == CT_STR && strcmp(prop, "length") == 0) return CT_INT;
-                        /* any other property on a typed string/array is a METHOD VALUE:
-                         * emit_member_field boxes it (mochi_method_value), so typing the
-                         * read as CT_STR/CT_ARR types the C variable `const char *` and
-                         * `var sm = "abc".split;` then fails to compile when sm is
-                         * called. Keep the inferred type equal to what is emitted. */
-                        if (ot == CT_STR) return CT_MOCHI_VAL;
+            if (ot == CT_STR && strcmp(prop, "length") == 0) return CT_INT;
+            if (ot == CT_STR) return CT_STR;
             if (ot == CT_OBJ) {
                 /* look up symbol for struct */
                 if (n->obj->kind == N_IDENT) {

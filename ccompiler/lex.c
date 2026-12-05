@@ -111,8 +111,8 @@ static CmcToken tok(CmcTokKind k, CmcLexer *lx, size_t start, int line, int col)
     t.text.ptr = lx->src + start;
     t.text.len = lx->pos - start;
     t.num = 0; t.bigint = 0;
-    t.is_regex = 0; t.regex_flags[0] = 0;
     t.line = line; t.col = col;
+    t.is_regex = 0; t.regex_flags = NULL;
     return t;
 }
 
@@ -217,18 +217,24 @@ static CmcToken lex_regex(CmcLexer *lx, size_t start, int line, int col) {
     body[blen] = 0;
     if (peek(lx) == '/') {
         advance(lx);
-        char flags[8]; size_t fl = 0;
-        while (is_ident_char(peek(lx)) && fl < sizeof(flags) - 1)
-            flags[fl++] = (char)advance(lx); /* gimsy subset */
-        flags[fl] = 0;
-        CmcToken t = tok(TK_STR, lx, start, line, col);
-        t.text.ptr = body; t.text.len = blen;
-        t.is_regex = 1;
-        memcpy(t.regex_flags, flags, sizeof t.regex_flags);
-        return t;
+        while (is_ident_char(peek(lx))) advance(lx); /* flags */
     }
     CmcToken t = tok(TK_STR, lx, start, line, col);
     t.text.ptr = body; t.text.len = blen;
+    /* capture flags (g / i / m / u / y / s) — needed by the regex API */
+    if (peek(lx) == '/') {
+        advance(lx);
+        size_t fstart = lx->pos;
+        while (is_ident_char(peek(lx))) advance(lx); /* flags */
+        size_t flen = lx->pos - fstart;
+        if (flen > 0) {
+            char *f = (char *)cmc_arena_alloc(lx->arena, flen + 1);
+            memcpy(f, lx->src + fstart, flen);
+            f[flen] = 0;
+            t.regex_flags = f;
+        }
+    }
+    t.is_regex = 1;
     return t;
 }
 

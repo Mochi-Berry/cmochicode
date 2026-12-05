@@ -133,9 +133,13 @@ void co_str(Emit *em, Buf *b, EStr e) {
     /* an array/object is a POINTER, not a C string: stringifying it must go
      * through the runtime (array -> "1,2", object -> "[object Object]") */
     else if (e.type == CT_ARR) b_putf(b, "mochi_val_str(mochi_arr_box(%s))", e.code);
-    else if (e.type == CT_OBJ) b_putf(b, "mochi_val_str(mochi_obj_box(%s))", e.code);
-    else b_put(b, e.code);
-}
+        /* a RegExp literal/boxed value is already a mochi_val (module-backed);
+         * mochi_obj_box would double-box it into a plain object */
+        else if (e.type == CT_OBJ && e.struct_name && !strcmp(e.struct_name, "RegExp"))
+            b_putf(b, "mochi_val_str(%s)", e.code);
+        else if (e.type == CT_OBJ) b_putf(b, "mochi_val_str(mochi_obj_box(%s))", e.code);
+        else b_put(b, e.code);
+    }
 
 void co_bool(Emit *em, Buf *b, EStr e) {
     if (e.type == CT_MOCHI_VAL || cmc_is_val_code(e.code)) b_putf(b, "mochi_val_bool(%s)", e.code);
@@ -158,7 +162,10 @@ void co_box(Buf *b, EStr e) {
     else if (e.type == CT_NULL) b_put(b, "mochi_null()");
     else if (e.type == CT_UNDEF) b_put(b, "mochi_undef()");
     else if (e.type == CT_ARR) b_putf(b, "mochi_arr_box(%s)", e.code);
-    else if (e.type == CT_OBJ) b_putf(b, "mochi_obj_box(%s)", e.code);
+        /* RegExp is module-backed: already a mochi_val (like the builtins) */
+        else if (e.type == CT_OBJ && e.struct_name && !strcmp(e.struct_name, "RegExp"))
+            b_put(b, e.code);
+        else if (e.type == CT_OBJ) b_putf(b, "mochi_obj_box(%s)", e.code);
     else b_putf(b, "mochi_num(0)");
 }
 
@@ -232,9 +239,9 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
                 else if (ev.type == CT_INT64) { b_put(fmt, "%lld"); farg_push(fargs, ev.code); }
                 else if (ev.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", ev.code); farg_push(fargs, t); free(t); }
                 else if (ev.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, ev.code); }
-                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_inspect(%s)", ev.code); farg_push(fargs, t); free(t); }
-                                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", ev.code); farg_push(fargs, t); free(t); }
-                                else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, ev); farg_push(fargs, s.s); free(s.s); }
+                else if (ev.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_str(%s)", ev.code); farg_push(fargs, t); free(t); }
+                else if (ev.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", ev.code); farg_push(fargs, t); free(t); }
+                else { b_put(fmt, "%s"); Buf s; b_init(&s); co_str(em, &s, ev); farg_push(fargs, s.s); free(s.s); }
             }
         }
         return;
@@ -244,8 +251,8 @@ void append_print_arg(Emit *em, CmcNode *node, EStr e, Buf *fmt, Buf *fargs) {
     else if (e.type == CT_DOUBLE) { b_put(fmt, "%s"); char *t = wrapf("mochi_fmt_num_js(%s)", e.code); farg_push(fargs, t); free(t); }
     else if (e.type == CT_STR) { b_put(fmt, "%s"); farg_push(fargs, e.code); }
     else if (e.type == CT_BOOL) { b_put(fmt, "%s"); char *t = wrapf("(%s ? \"true\" : \"false\")", e.code); farg_push(fargs, t); free(t); }
-    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_inspect(%s)", e.code); farg_push(fargs, t); free(t); }
-        else if (e.type == CT_NULL) { b_put(fmt, "null"); }
+    else if (e.type == CT_MOCHI_VAL) { b_put(fmt, "%s"); char *t = wrapf("mochi_val_str(%s)", e.code); farg_push(fargs, t); free(t); }
+    else if (e.type == CT_NULL) { b_put(fmt, "null"); }
     else if (e.type == CT_UNDEF) { b_put(fmt, "undefined"); }
     else if (e.type == CT_ARR) {
         b_put(fmt, "%s");

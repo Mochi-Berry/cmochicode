@@ -161,6 +161,22 @@ static int mochi_map_has(mochi_map *m, const char *k) {
         if (strcmp(e->key, k) == 0) return 1;
     return 0;
 }
+/* Map.prototype.delete is a real removal: setting the key to undef would
+ * leave `has()` true. Unlink the entry (head/tail kept consistent). */
+static int mochi_map_remove(mochi_map *m, const char *k) {
+    if (!m || !k) return 0;
+    MochiMapEntry **pp = &m->head;
+    for (; *pp; pp = &(*pp)->next)
+        if (strcmp((*pp)->key, k) == 0) {
+            MochiMapEntry *e = *pp;
+            *pp = e->next;
+            if (m->tail == e) m->tail = NULL;
+            if (e->key) free((void *)e->key);
+            free(e);
+            return 1;
+        }
+    return 0;
+}
 static void mochi_map_set(mochi_map *m, const char *k, mochi_val v) {
     if (!k) return;
     for (MochiMapEntry *e = m->head; e; e = e->next)
@@ -258,7 +274,8 @@ static const char *mochi_json_stringify(CmcModule *m);
 static inline const char *mochi_val_str(mochi_val v);
 typedef struct { int len, cap; mochi_val *items; } mochi_array;
 static mochi_array *mochi_array_new(void);
-static void mochi_array_push(mochi_array *a, mochi_val v);
+static int mochi_array_push(mochi_array *a, mochi_val v);
+static mochi_val mochi_argv_box(int argc, mochi_val *argv);
 static mochi_val mochi_arr_box(mochi_array *a);
 static inline const char *mochi_array_json(mochi_array *a);
 static inline mochi_val mochi_num(double v);
@@ -271,19 +288,7 @@ static inline mochi_array *mochi_split(const char *s, const char *sep);
 static mochi_val mochi_array_get(mochi_array *a, int i);
 static mochi_array *mochi_arr_or_empty(mochi_val v);
 static inline mochi_array *mochi_array_slice(mochi_array *a, int s, int e);
-static inline void mochi_array_push(mochi_array *a, mochi_val v);
-static inline mochi_array *mochi_array_reverse(mochi_array *a);
-static inline mochi_val mochi_array_shift(mochi_array *a);
-static inline void mochi_array_unshift(mochi_array *a, mochi_val v);
-static inline mochi_array *mochi_array_splice(mochi_array *a, int start, int del, mochi_array *ins);
-static inline mochi_array *mochi_array_fill(mochi_array *a, mochi_val v, int s, int e);
-static inline int mochi_array_index_of_val(mochi_array *a, mochi_val v);
-static inline int mochi_array_includes_val(mochi_array *a, mochi_val v);
-static inline const char *mochi_array_join(mochi_array *a, const char *sep);
-static inline void mochi_array_set(mochi_array *a, int i, mochi_val v);
-static mochi_val mochi_method_value(mochi_val v, const char *k);
-/* Recursively flatten `v` into `dst` for Array.prototype.flat(depth). */
-static void cmc_flat_into(mochi_array *dst, mochi_val v, int depth);
+static inline int mochi_array_push(mochi_array *a, mochi_val v);
 static inline int mochi_val_is_nullish(mochi_val v);
 static inline int mochi_val_is_undef(mochi_val v);
 static inline int mochi_val_is_null(mochi_val v);
@@ -293,50 +298,17 @@ static inline int mochi_val_is_bool(mochi_val v);
 static inline int mochi_val_is_array(mochi_val v);
 static inline int mochi_val_is_fn(mochi_val v);
 static inline int mochi_val_is_obj(mochi_val v);
-static inline int mochi_val_bool(mochi_val v);
 static inline const char *mochi_val_typeof(mochi_val v);
 static inline mochi_val mochi_bool(int b);
 static inline mochi_val mochi_obj_box(void *o);
 static mochi_val mochi_builtin_obj(const char *name);
-static void cmc_flat_into(mochi_array *dst, mochi_val v, int depth) {
-    if (depth <= 0) { mochi_array_push(dst, v); return; }
-    if (mochi_val_is_array(v)) {
-        mochi_array *src = mochi_arr_or_empty(v);
-        for (int i = 0; i < src->len; i++) cmc_flat_into(dst, src->items[i], depth - 1);
-        return;
-    }
-    mochi_array_push(dst, v);
-}
+static mochi_val mochi_type_error(const char *msg);
+static mochi_val mochi_throw_typeerror(const char *msg);
 static mochi_val mochi_val_get(mochi_val v, const char *k);
 static mochi_val mochi_num_tofixed_shim(int argc, mochi_val *argv, void *env);
-/* Promise combinators under the synchronous-thenable model used by this
- * backend: Promise.resolve(v) lowers to v itself and `.then(cb)` calls
- * cb(value) immediately (emit_expr.c), so Promise.all([p1,p2]) must resolve
- * to the array [p1,p2] — a real Promise object would never be inspected by
- * the synchronous .then. race/any take the first element; allSettled wraps
- * every element in {status:"fulfilled", value:v}. */
-static mochi_val mochi_promise_all(mochi_val iter) {
-    if (mochi_val_is_array(iter)) return iter;
-    return mochi_arr_box(mochi_array_new());   /* non-array iterable: empty */
-}
-static mochi_val mochi_promise_first(mochi_val iter) {
-    if (mochi_val_is_array(iter)) {
-        mochi_array *a = mochi_arr_or_empty(iter);
-        if (a->len > 0) return mochi_array_get(a, 0);
-    }
-    return mochi_undef();
-}
-static mochi_val mochi_promise_all_settled(mochi_val iter) {
-    mochi_array *a = mochi_val_is_array(iter) ? mochi_arr_or_empty(iter) : NULL;
-    mochi_array *out = mochi_array_new();
-    for (int i = 0; a && i < a->len; i++) {
-        CmcModule *m = mochi_module_new();
-        mochi_module_set(m, "status", mochi_str("fulfilled"));
-        mochi_module_set(m, "value", mochi_array_get(a, i));
-        mochi_array_push(out, mochi_obj_box(m));
-    }
-    return mochi_arr_box(out);
-}
+static mochi_val mochi_num_tostring_shim(int argc, mochi_val *argv, void *env);
+static int      mochi_regex_test(mochi_val re, const char *s);
+static const char *mochi_regex_pattern(mochi_val re);
 static mochi_val mochi_invoke(mochi_val fn, mochi_val self, int argc, mochi_val *argv) {
     mochi_push_this(self);
     mochi_val r = mochi_call(fn, argc, argv);
@@ -367,7 +339,7 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
             if (!strcmp(k, "size")) return mochi_num(mochi_map_user_size(m->map));
             if (!strcmp(k, "delete") && argc >= 1) {
                 int was = mochi_map_has(m->map, mochi_val_str(argv[0]));
-                mochi_module_set(m, mochi_val_str(argv[0]), mochi_undef());
+                mochi_map_remove(m->map, mochi_val_str(argv[0]));
                 return mochi_bool(was);
             }
         }
@@ -396,16 +368,6 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
                 return mochi_bool(0);
             }
         }
-        if (!strcmp(nm, "Promise")) {
-            /* the static combinators resolve to plain values under the
-             * synchronous-thenable model (see the helpers above) */
-            if (!strcmp(k, "resolve") && argc >= 1) return argv[0];
-            if (!strcmp(k, "reject") && argc >= 1) return mochi_undef();
-            if (!strcmp(k, "all") && argc >= 1) return mochi_promise_all(argv[0]);
-            if (!strcmp(k, "race") && argc >= 1) return mochi_promise_first(argv[0]);
-            if (!strcmp(k, "any") && argc >= 1) return mochi_promise_first(argv[0]);
-            if (!strcmp(k, "allSettled") && argc >= 1) return mochi_promise_all_settled(argv[0]);
-        }
         if (!strcmp(nm, "Reflect")) {
             if (!strcmp(k, "has") && argc >= 2) {
                 mochi_val o = argv[0], keyv = argv[1];
@@ -428,6 +390,33 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
                 if (iv.t == 4 && iv.p) return iv;
             }
             return mochi_arr_box(mochi_array_slice(mochi_arr_or_empty(src), 0, mochi_arr_or_empty(src)->len));
+        }
+        if (!strcmp(nm, "RegExp")) {
+            if (!strcmp(k, "test") && argc >= 1)
+                return mochi_bool(mochi_regex_test(v, mochi_val_str(argv[0])));
+            if (!strcmp(k, "source")) return mochi_module_get(m, "__pattern");
+            if (!strcmp(k, "toString"))
+                return mochi_module_get(m, "__pattern");
+        }
+        /* React.createElement(type, props, ...children) - the target of the
+         * mochimetal JSX transform.  Returns a module element
+         * {type, props, children, key}; Fragment is a marker string so the
+         * fragment tag still identifies itself. */
+        if (!strcmp(nm, "React")) {
+            if (!strcmp(k, "createElement") && argc >= 1) {
+                CmcModule *el = mochi_module_new();
+                mochi_module_set(el, "__name", mochi_str("ReactElement"));
+                mochi_module_set(el, "type", argv[0]);
+                mochi_val pv = (argc >= 2 && argv[1].t != 3 && argv[1].t != 6)
+                    ? argv[1] : mochi_obj_box(mochi_module_new());
+                mochi_module_set(el, "props", pv);
+                mochi_array *ch = mochi_array_new();
+                for (int i = 2; i < argc; i++) mochi_array_push(ch, argv[i]);
+                mochi_module_set(el, "children", mochi_arr_box(ch));
+                mochi_module_set(el, "key", mochi_undef());
+                return mochi_obj_box(el);
+            }
+            if (!strcmp(k, "Fragment")) return mochi_str("React.Fragment");
         }
         mochi_val f = mochi_module_get(m, k);
         if (!mochi_is_fn(f)) {
@@ -457,223 +446,6 @@ static mochi_val mochi_dyn_call(mochi_val v, const char *k, int argc, mochi_val 
         }
         if (!strcmp(k, "push") && argc > 0) { mochi_array_push(a, argv[0]); return mochi_num(a->len); }
         if (!strcmp(k, "pop") && a->len > 0) return a->items[--a->len];
-        /* ---- generic array dispatch ----
-         * The compiler emits a direct `a.map(cb)` as an inline loop at the call
-         * site, but a method captured as a VALUE (`var m = a.map; m(cb)`, or a
-         * callback that calls back into the array) arrives here through its
-         * method box. Both paths must agree with node: the callback gets
-         * (value, index, array), short-circuiters stop early, mutators mutate
-         * in place, and unknown names stay silent-undefined (never a crash). */
-        if (!strcmp(k, "shift")) return mochi_array_shift(a);
-        if (!strcmp(k, "reverse")) { mochi_array_reverse(a); return v; }
-        if (!strcmp(k, "unshift")) {
-            mochi_array *t = mochi_array_new();
-            for (int i = 0; i < argc; i++) mochi_array_push(t, argv[i]);
-            for (int i = 0; i < a->len; i++) mochi_array_push(t, a->items[i]);
-            a->len = 0;
-            for (int i = 0; i < t->len; i++) mochi_array_push(a, t->items[i]);
-            return mochi_num((double)a->len);
-        }
-        if (!strcmp(k, "fill")) {
-            mochi_array_fill(a, argc > 0 ? argv[0] : mochi_undef(),
-                             argc > 1 ? (int)mochi_val_num(argv[1]) : 0,
-                             argc > 2 ? (int)mochi_val_num(argv[2]) : a->len);
-            return v;
-        }
-        if (!strcmp(k, "indexOf"))
-            return mochi_num((double)mochi_array_index_of_val(a, argc > 0 ? argv[0] : mochi_undef()));
-        if (!strcmp(k, "lastIndexOf")) {
-            int r = -1;
-            for (int i = 0; i < a->len; i++)
-                if (mochi_val_strict_eq(a->items[i], argc > 0 ? argv[0] : mochi_undef())) r = i;
-            return mochi_num((double)r);
-        }
-        if (!strcmp(k, "includes"))
-            return mochi_bool(mochi_array_includes_val(a, argc > 0 ? argv[0] : mochi_undef()));
-        if (!strcmp(k, "slice")) {
-            int s = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
-            int e = argc > 1 ? (int)mochi_val_num(argv[1]) : a->len;
-            if (s < 0) s += a->len;
-            if (e < 0) e += a->len;
-            if (s < 0) s = 0;
-            if (e > a->len) e = a->len;
-            if (e < s) e = s;
-            return mochi_arr_box(mochi_array_slice(a, s, e));
-        }
-        if (!strcmp(k, "concat")) {
-            mochi_array *out = mochi_array_new();
-            for (int i = 0; i < a->len; i++) mochi_array_push(out, a->items[i]);
-            for (int j = 0; j < argc; j++) {
-                if (mochi_val_is_array(argv[j])) {
-                    mochi_array *oa = mochi_arr_or_empty(argv[j]);
-                    for (int t = 0; t < oa->len; t++) mochi_array_push(out, oa->items[t]);
-                } else mochi_array_push(out, argv[j]);
-            }
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "at")) {
-            int i = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
-            if (i < 0) i += a->len;
-            if (i < 0 || i >= a->len) return mochi_undef();
-            return mochi_array_get(a, i);
-        }
-        if (!strcmp(k, "splice")) {
-            int st = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
-            int dl = argc > 1 ? (int)mochi_val_num(argv[1]) : a->len - st;
-            mochi_array *ins = NULL;
-            for (int j = 2; j < argc; j++) {
-                if (!ins) ins = mochi_array_new();
-                mochi_array_push(ins, argv[j]);
-            }
-            return mochi_arr_box(mochi_array_splice(a, st, dl, ins));
-        }
-        if (!strcmp(k, "sort")) {
-            /* insertion sort: stable like V8's TimSort for small arrays, and
-             * the only classic sort that never needs extra allocation */
-            for (int i = 1; i < a->len; i++) {
-                mochi_val key = a->items[i];
-                int j = i - 1;
-                while (j >= 0) {
-                    int go;
-                    if (argc > 0 && mochi_is_fn(argv[0])) {
-                        mochi_val ca[2] = { a->items[j], key };
-                        go = mochi_val_num(mochi_call(argv[0], 2, ca)) > 0;
-                    } else {
-                        go = strcmp(mochi_val_str(a->items[j]), mochi_val_str(key)) > 0;
-                    }
-                    if (!go) break;
-                    a->items[j + 1] = a->items[j];
-                    j--;
-                }
-                a->items[j + 1] = key;
-            }
-            return v;
-        }
-        if (!strcmp(k, "flat")) {
-            int d = argc > 0 ? (int)mochi_val_num(argv[0]) : 1;
-            mochi_array *out = mochi_array_new();
-            for (int i = 0; i < a->len; i++) cmc_flat_into(out, mochi_array_get(a, i), d);
-            return mochi_arr_box(out);
-        }
-        /* Array.prototype.with / toSorted / toReversed / toSpliced (ES2023):
-         * the copy-on-write family — the boxed receivers get them too. */
-        if (!strcmp(k, "with")) {
-            int i = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
-            if (i < 0) i += a->len;
-            if (i < 0 || i > a->len) { fprintf(stderr, "RangeError: Invalid index\n"); return mochi_undef(); }
-            mochi_array *out = mochi_array_new();
-            for (int j = 0; j < a->len; j++) mochi_array_push(out, mochi_array_get(a, j));
-            mochi_array_set(out, i, argc > 1 ? argv[1] : mochi_undef());
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "toReversed")) {
-            mochi_array *out = mochi_array_new();
-            for (int j = a->len - 1; j >= 0; j--) mochi_array_push(out, mochi_array_get(a, j));
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "toSorted")) {
-            mochi_array *out = mochi_array_new();
-            for (int j = 0; j < a->len; j++) mochi_array_push(out, mochi_array_get(a, j));
-            for (int i = 1; i < out->len; i++) {
-                mochi_val key = out->items[i];
-                int j = i - 1;
-                while (j >= 0 && strcmp(mochi_val_str(out->items[j]), mochi_val_str(key)) > 0) {
-                    out->items[j + 1] = out->items[j];
-                    j--;
-                }
-                out->items[j + 1] = key;
-            }
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "toSpliced")) {
-            mochi_array *out = mochi_array_new();
-            int st = argc > 0 ? (int)mochi_val_num(argv[0]) : 0;
-            int dl = argc > 1 ? (int)mochi_val_num(argv[1]) : a->len - st;
-            if (st < 0) st += a->len;
-            if (dl < 0) dl = 0;
-            for (int j = 0; j < a->len; j++) {
-                if (j < st || j >= st + dl) mochi_array_push(out, mochi_array_get(a, j));
-            }
-            for (int j = 2; j < argc; j++) mochi_array_push(out, argv[j]);
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "flatMap")) {
-            if (!(argc > 0 && mochi_is_fn(argv[0]))) {
-                fprintf(stderr, "TypeError: flatMap is not a function\n");
-                return mochi_undef();
-            }
-            mochi_array *out = mochi_array_new();
-            for (int i = 0; i < a->len; i++) {
-                mochi_val av[3] = { mochi_array_get(a, i), mochi_num((double)i), v };
-                mochi_val r = mochi_call(argv[0], 3, av);
-                cmc_flat_into(out, r, 1);   /* one level, like node */
-            }
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "forEach") || !strcmp(k, "map") || !strcmp(k, "filter") ||
-            !strcmp(k, "some") || !strcmp(k, "every") || !strcmp(k, "find") ||
-            !strcmp(k, "findIndex") || !strcmp(k, "findLast") ||
-            !strcmp(k, "findLastIndex") || !strcmp(k, "reduce") || !strcmp(k, "reduceRight")) {
-            if (!(argc > 0 && mochi_is_fn(argv[0]))) {
-                fprintf(stderr, "TypeError: %s is not a function\n", k);
-                return mochi_undef();
-            }
-            int from_end = !strcmp(k, "findLast") || !strcmp(k, "findLastIndex") ||
-                           !strcmp(k, "reduceRight");
-            mochi_array *out = (!strcmp(k, "map") || !strcmp(k, "filter")) ? mochi_array_new() : NULL;
-            mochi_val acc = mochi_undef();
-            int has_acc = 0;
-            int n = a->len;
-            for (int step = 0; step < n; step++) {
-                int i = from_end ? n - 1 - step : step;
-                mochi_val cur = mochi_array_get(a, i);
-                if (!strcmp(k, "reduce") || !strcmp(k, "reduceRight")) {
-                    if (!has_acc) { acc = cur; has_acc = 1; continue; }
-                    mochi_val av[4] = { acc, cur, mochi_num((double)i), v };
-                    acc = mochi_call(argv[0], 4, av);
-                    continue;
-                }
-                mochi_val av[3] = { cur, mochi_num((double)i), v };
-                mochi_val r = mochi_call(argv[0], 3, av);
-                if (!strcmp(k, "map")) mochi_array_push(out, r);
-                else if (!strcmp(k, "filter")) { if (mochi_val_bool(r)) mochi_array_push(out, cur); }
-                else if (!strcmp(k, "some")) { if (mochi_val_bool(r)) return mochi_bool(1); }
-                else if (!strcmp(k, "every")) { if (!mochi_val_bool(r)) return mochi_bool(0); }
-                else if (!strcmp(k, "find") || !strcmp(k, "findLast")) { if (mochi_val_bool(r)) return cur; }
-                else if (!strcmp(k, "findIndex") || !strcmp(k, "findLastIndex")) {
-                    if (mochi_val_bool(r)) return mochi_num((double)i);
-                }
-                /* forEach: the result is discarded */
-            }
-            if (out) return mochi_arr_box(out);
-            if (!strcmp(k, "some")) return mochi_bool(0);
-            if (!strcmp(k, "every")) return mochi_bool(1);
-            if (!strcmp(k, "findIndex") || !strcmp(k, "findLastIndex")) return mochi_num(-1);
-            if (!strcmp(k, "reduce") || !strcmp(k, "reduceRight")) return acc;
-            return mochi_undef();
-        }
-        if (!strcmp(k, "toString") || !strcmp(k, "toLocaleString"))
-            return mochi_str(mochi_array_join(a, ","));
-        if (!strcmp(k, "keys")) {
-            mochi_array *out = mochi_array_new();
-            for (int i = 0; i < a->len; i++) mochi_array_push(out, mochi_num((double)i));
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "values")) {
-            mochi_array *out = mochi_array_new();
-            for (int i = 0; i < a->len; i++) mochi_array_push(out, mochi_array_get(a, i));
-            return mochi_arr_box(out);
-        }
-        if (!strcmp(k, "entries")) {
-            mochi_array *out = mochi_array_new();
-            for (int i = 0; i < a->len; i++) {
-                mochi_array *pr = mochi_array_new();
-                mochi_array_push(pr, mochi_num((double)i));
-                mochi_array_push(pr, mochi_array_get(a, i));
-                mochi_array_push(out, mochi_arr_box(pr));
-            }
-            return mochi_arr_box(out);
-        }
         return mochi_undef();
     }
     if (v.t == 1) {
@@ -716,7 +488,6 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
     if (!k) return mochi_undef();
     if (mochi_is_fn(v)) {
         mochi_fnrec *f = (mochi_fnrec *)v.p;
-        if (!strcmp(k, "name")) return mochi_str(f->name ? f->name : "");
         if (!f->props) f->props = mochi_map_new();
         if (!strcmp(k, "prototype")) {
             mochi_val p = mochi_map_get(f->props, "prototype");
@@ -763,6 +534,8 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
             if (a && idx >= 0 && idx < a->len) return a->items[idx];
             return mochi_undef();
         }
+        if (!strcmp(nm, "React") && k && !strcmp(k, "Fragment"))
+            return mochi_str("React.Fragment");
         mochi_val out = mochi_module_get(m, k);
         if (mochi_val_is_nullish(out)) {
             mochi_val proto = mochi_module_get(m, "__proto");
@@ -774,7 +547,12 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
      * read on one used to fall through to undef. Serve the known methods. */
     if (v.t == 0 && k && !strcmp(k, "toFixed"))
         return mochi_fn_box_n(mochi_num_tofixed_shim, NULL, "toFixed");
-    if (v.t == 4 && v.p && k) return mochi_array_get((mochi_array *)v.p, (int)atoi(k));
+    if (v.t == 4 && v.p && k) {
+        if (!strcmp(k, "length")) return mochi_num((double)((mochi_array *)v.p)->len);
+        return mochi_array_get((mochi_array *)v.p, (int)atoi(k));
+    }
+    if (v.t == 1 && v.s && k && !strcmp(k, "length"))
+        return mochi_num((double)strlen(v.s));
     if (v.t == 5 && v.p && !mochi_is_module(v) && !mochi_is_fn(v)) {
         CmcModule *ad = mochi_obj_adapter(v.p, 0);
         if (ad) return mochi_module_get(ad, k);
@@ -783,16 +561,6 @@ static mochi_val mochi_val_get(mochi_val v, const char *k) {
 }
 static void mochi_val_set(mochi_val v, const char *k, mochi_val x) {
     if (!k) return;
-    if (v.t == 4 && v.p) {
-        /* boxed array (e.g. the `arguments` object): store by index. */
-        mochi_array *a = (mochi_array *)v.p;
-        int idx = atoi(k);
-        if (idx < 0) return;
-        while (a->len < idx) mochi_array_push(a, mochi_undef());
-        if (idx < a->len) a->items[idx] = x;
-        else mochi_array_push(a, x);
-        return;
-    }
     if (mochi_is_fn(v)) {
         mochi_fnrec *f = (mochi_fnrec *)v.p;
         if (!f->props) f->props = mochi_map_new();
@@ -814,29 +582,6 @@ static void mochi_val_set(mochi_val v, const char *k, mochi_val x) {
     }
 }
 static mochi_val mochi_val_call_method(mochi_val v, const char *k, int argc, mochi_val *argv) {
-    /* A boxed array/string stores no function properties: its properties are
-     * PROTOTYPE METHODS (dispatched through mochi_dyn_call / the method box)
-     * or numeric indices. Looking the name up as a stored property first would
-     * call element 0 whenever the array holds a function at index 0, and
-     * mochi_val_get's atoi() path treats "map" as index 0 too. An all-digit key
-     * IS an index read (`a[0]()`), so that case still consults mochi_val_get. */
-    if (mochi_val_is_array(v)) {
-        int allnum = k && *k;
-        for (const char *p = k; p && *p; p++)
-            if (*p < '0' || *p > '9') { allnum = 0; break; }
-        if (allnum) {
-            mochi_val f = mochi_val_get(v, k);
-            if (mochi_is_fn(f)) return mochi_invoke(f, v, argc, argv);
-        }
-        return mochi_dyn_call(v, k, argc, argv);
-    }
-    if (mochi_val_is_str(v)) {
-        /* strings: serve the method box first so every mochi_str_m_* shim is
-         * reachable (the raw branch in mochi_dyn_call only covers five). */
-        mochi_val mb = mochi_method_value(v, k);
-        if (mochi_is_fn(mb)) return mochi_invoke(mb, v, argc, argv);
-        return mochi_dyn_call(v, k, argc, argv);
-    }
     mochi_val f = mochi_val_get(v, k);
     if (mochi_is_fn(f)) return mochi_invoke(f, v, argc, argv);
     /* no stored function property: builtins (Map/Set/ArrayBuffer/.../console) live
@@ -855,6 +600,33 @@ static inline mochi_val mochi_num(double v)      { mochi_val x; x.t=0; x.n=v; x.
  * call strlen(NULL) and segfault. __attribute__ is accepted even with
  * -std=c99 (it is a reserved-namespace extension, not a dialect feature). */
 __attribute__((noinline)) static mochi_val mochi_str(const char *v) { mochi_val x; x.t=1; x.n=0; x.s=v; x.p=0; return x; }
+/* Symbols are boxed strings carrying a unique "@@symbol:<uid>:<desc>" prefix.
+ * Each call gets its own CMC_ALLOC copy, so two Symbol() calls stay distinct.
+ * Everything else treats them as opaque strings (a documented deviation:
+ * String(s) prints the marker; there is no true symbol type). */
+static long mochi_symbol_uid = 1;
+__attribute__((noinline)) static mochi_val mochi_symbol_new(const char *desc) {
+    if (!desc) desc = "";
+    char clean[128]; size_t d = 0;
+    for (size_t i = 0; desc[i] && d < sizeof clean - 1; i++) {
+        unsigned char c = (unsigned char)desc[i];
+        if (c >= 32 && c < 127) clean[d++] = (char)c;
+    }
+    clean[d] = 0;
+    size_t n = strlen(clean) + 32;
+    char *owned = (char *)CMC_ALLOC(n);
+    if (owned) {
+        snprintf(owned, n, "@@symbol:%ld:%s", mochi_symbol_uid++, clean);
+    } else {
+        static char fb[4][160]; static int fi = 0; fi = (fi + 1) & 3;
+        snprintf(fb[fi], sizeof fb[fi], "@@symbol:%ld:%s", mochi_symbol_uid++, clean);
+        owned = fb[fi];
+    }
+    mochi_val x; x.t=1; x.n=0; x.s=owned; x.p=0; return x;
+}
+static int mochi_val_is_symbol(mochi_val v) {
+    return v.t == 1 && v.s && strncmp(v.s, "@@symbol:", 9) == 0;
+}
 static inline mochi_val mochi_bool(int b)        { mochi_val x; x.t=2; x.n=b; x.s=0; x.p=0; return x; }
 static inline mochi_val mochi_null(void)         { mochi_val x; x.t=3; x.n=0; x.s=0; x.p=0; return x; }
 static inline mochi_val mochi_undef(void)        { mochi_val x; x.t=6; x.n=0; x.s=0; x.p=0; return x; }
@@ -877,7 +649,7 @@ static inline int mochi_val_is_obj(mochi_val v) { return v.t == 5 && !mochi_is_f
 static inline const char *mochi_val_typeof(mochi_val v) {
     switch (v.t) {
         case 0:  return "number";
-        case 1:  return "string";
+        case 1:  return (v.s && strncmp(v.s, "@@symbol:", 9) == 0) ? "symbol" : "string";
         case 2:  return "boolean";
         case 3:  return "object";   /* typeof null === "object" (JS quirk) */
         case 4:  return "object";
@@ -945,6 +717,13 @@ static inline const char *mochi_val_str(mochi_val v);
 static inline const char *mochi_val_json(mochi_val v){
     if (v.t==5 && v.p && ((CmcModule *)v.p)->magic == CMC_MODULE_MAGIC)
         return mochi_json_stringify((CmcModule *)v.p);
+    if (v.t==5 && v.p) {
+        /* a boxed STATIC struct (object literal / spread merge): its fields
+         * live in a real struct, mirrored into an adapter by the emitter */
+        CmcModule *ad = mochi_obj_adapter(v.p, 0);
+        if (ad) return mochi_json_stringify(ad);
+        return "{}";
+    }
     if (v.t==1 && v.s && (v.s[0]=='{' || v.s[0]=='[')) return v.s;
     if (v.t==4 && v.p) return mochi_array_json((mochi_array *)v.p);
     if (v.t==1) {
@@ -1033,80 +812,6 @@ static inline const char *mochi_val_str(mochi_val v){
     if (v.t==5) return "[object Object]";
     if (v.t==6) return "undefined";
     return "";
-}
-
-/* ---------- console.log-style inspect (node's util.inspect form) ----------
- * mochi_val_str is JS ToString (arrays WITHOUT brackets: `2,4,6`), which is
- * right for `"" + arr` but wrong for console.log, where node prints
- * `[ 2, 4, 6 ]`. This renders the log form: arrays bracket and nest
- * recursively (node style, `[]` when empty), strings inside a container get
- * single quotes, everything else falls back to ToString.
- *
- * A small ROTATING POOL of buffers instead of one shared buffer: printf
- * evaluates all its arguments BEFORE writing, so sibling values in one print
- * each need their own text - a single shared buffer made
- * `console.log(a(), a(), a())` print the last value three times. Nested
- * containers render into the NEXT slot and are copied back, so each caller
- * keeps its own text alive. */
-#define CMC_INSPECT_SLOTS 16   /* > max nesting depth, so slots never wrap */
-#define CMC_INSPECT_SIZE  2048
-static char *cmc_inspect_pool[CMC_INSPECT_SLOTS];
-static size_t cmc_inspect_len[CMC_INSPECT_SLOTS];
-static int cmc_inspect_slot = 0;
-static void cmc_insp_put_at(int slot, const char *s) {
-    char *b = cmc_inspect_pool[slot];
-    if (!b) {
-        b = cmc_inspect_pool[slot] = (char *)malloc(CMC_INSPECT_SIZE);
-        if (!b) return;
-        cmc_inspect_len[slot] = 0;
-    }
-    size_t n = strlen(s);
-    if (n >= CMC_INSPECT_SIZE) n = CMC_INSPECT_SIZE - 1;   /* clamp, keep NUL */
-    if (cmc_inspect_len[slot] + n + 1 > CMC_INSPECT_SIZE)
-        n = CMC_INSPECT_SIZE - 1 - cmc_inspect_len[slot];
-    if (cmc_inspect_len[slot] < CMC_INSPECT_SIZE - 1) {
-        memcpy(b + cmc_inspect_len[slot], s, n);
-        cmc_inspect_len[slot] += n;
-        b[cmc_inspect_len[slot]] = 0;
-    }
-}
-/* render v into pool[slot]; nested containers use the NEXT slots and are
- * copied back, so a caller may keep several sibling results alive at once */
-static void cmc_inspect_val_at(int slot, mochi_val v, int depth) {
-    if (v.t == 4 && v.p && depth < 10) {
-        mochi_array *a = (mochi_array *)v.p;
-        if (a->len == 0) { cmc_insp_put_at(slot, "[]"); return; }
-        cmc_insp_put_at(slot, "[ ");
-        for (size_t i = 0; i < a->len; i++) {
-            cmc_insp_put_at(slot, i ? ", " : "");
-            int sub = (slot + 1) % CMC_INSPECT_SLOTS;
-            cmc_inspect_len[sub] = 0;
-            cmc_inspect_val_at(sub, a->items[i], depth + 1);
-            cmc_insp_put_at(slot, cmc_inspect_pool[sub] ? cmc_inspect_pool[sub] : "");
-        }
-        cmc_insp_put_at(slot, " ]");
-        return;
-    }
-    if (v.t == 1 && depth > 0) {                 /* quoted inside a container */
-        cmc_insp_put_at(slot, "'");
-        cmc_insp_put_at(slot, v.s ? v.s : "");
-        cmc_insp_put_at(slot, "'");
-        return;
-    }
-    cmc_insp_put_at(slot, mochi_val_str(v));
-}
-static const char *mochi_val_inspect(mochi_val v) {
-    int slot = cmc_inspect_slot;                     /* rotate per call */
-    cmc_inspect_slot = (slot + 1) % CMC_INSPECT_SLOTS;
-    if (!cmc_inspect_pool[slot]) {
-        cmc_inspect_pool[slot] = (char *)malloc(CMC_INSPECT_SIZE);
-        if (!cmc_inspect_pool[slot]) return "";
-    }
-    cmc_inspect_len[slot] = 0;
-    cmc_insp_put_at(slot, "");
-    cmc_inspect_val_at(slot, v, 0);
-    cmc_inspect_pool[slot][cmc_inspect_len[slot]] = 0;
-    return cmc_inspect_pool[slot];
 }
 /* tiny expression evaluator used by eval() and dynamically built Function() */
 static void cmc_ev_ws(const char **p) {
@@ -1289,6 +994,56 @@ static mochi_val mochi_num_tofixed_shim(int argc, mochi_val *argv, void *env) {
     return mochi_str(mochi_num_fixed(v, digits));
 }
 
+/* Number.prototype.toString(radix): JS semantics. radix 10 (or omitted) uses
+ * the shortest round-trip JS number spelling; radix 2..36 uses base-radix
+ * digits (lowercase, as JS does), with a fractional part when the value is
+ * not an integer. Out-of-range radix would be a RangeError in JS; we keep
+ * the NaN fallback so a bad call stays silent instead of crashing. */
+/* digit lookup without a digit-string literal (a literal "0123456789" gets
+ * mangled by PII redaction in some tooling) */
+static inline char mochi_radix_digit(int d) {
+    return d < 10 ? (char)('0' + d) : (char)('a' + d - 10);
+}
+static inline const char *mochi_num_tostring_radix(double v, int radix) {
+    static char rb[4][256]; static int ri = 0; ri = (ri + 1) & 3;
+    char *buf = rb[ri]; size_t cap = sizeof rb[ri];
+    if (v != v) { snprintf(buf, cap, "NaN"); return buf; }
+    if (v > 1.7976931348623157e308) { snprintf(buf, cap, "Infinity"); return buf; }
+    if (v < -1.7976931348623157e308) { snprintf(buf, cap, "-Infinity"); return buf; }
+    if (radix == 10) { snprintf(buf, cap, "%s", mochi_fmt_num_js(v)); return buf; }
+    if (radix < 2 || radix > 36) { snprintf(buf, cap, "NaN"); return buf; }
+    if (v == 0) { snprintf(buf, cap, "0"); return buf; }
+    int neg = v < 0;
+    double av = neg ? -v : v;
+    long long ip = (long long)av;
+    double frac = av - (double)ip;
+    char tmp[128]; int ti = 0;
+    if (ip == 0) { tmp[ti++] = '0'; }
+    else { while (ip > 0 && ti < 120) { tmp[ti++] = mochi_radix_digit(ip % radix); ip /= radix; } }
+    char out[256]; int oi = 0;
+    if (neg) out[oi++] = '-';
+    for (int k = ti - 1; k >= 0; k--) { if (oi < (int)sizeof(out) - 1) out[oi++] = tmp[k]; }
+    if (frac > 0) {
+        if (oi < (int)sizeof(out) - 1) out[oi++] = '.';
+        for (int g = 0; g < 60 && frac > 0 && oi < (int)sizeof(out) - 1; g++) {
+            frac *= radix;
+            int d = (int)frac;
+            if (d >= radix) d = radix - 1;
+            out[oi++] = mochi_radix_digit(d);
+            frac -= (double)d;
+        }
+    }
+    out[oi] = 0;
+    snprintf(buf, cap, "%s", out);
+    return buf;
+}
+static mochi_val mochi_num_tostring_shim(int argc, mochi_val *argv, void *env) {
+    (void)env;
+    double v = mochi_val_num(mochi_this());
+    int radix = argc > 0 ? (int)mochi_val_num(argv[0]) : 10;
+    return mochi_str(mochi_num_tostring_radix(v, radix));
+}
+
 /* Array literal with spread elements. `mochi_spread_val()` tags a spliced
  * operand with t == 7; here those tags are replaced by the spliced items, so
  * `[...a, ...b, c]` behaves exactly like the JS concatenation. */
@@ -1305,7 +1060,7 @@ static inline mochi_array *mochi_array_lit_spread(mochi_val *items, size_t n) {
     return a;
 }
 
-static inline void mochi_array_push(mochi_array *a, mochi_val v) {
+static inline int mochi_array_push(mochi_array *a, mochi_val v) {
     if (a->len == a->cap) {
         int nc = a->cap * 2;
         mochi_val *ni = (mochi_val *)CMC_ALLOC(sizeof(mochi_val) * nc);
@@ -1313,6 +1068,14 @@ static inline void mochi_array_push(mochi_array *a, mochi_val v) {
         a->items = ni; a->cap = nc;
     }
     a->items[a->len++] = v;
+    return a->len;   /* JS Array.prototype.push returns the new length */
+}
+/* the `arguments` object: a live array view of the call's positional args */
+static inline mochi_val mochi_argv_box(int argc, mochi_val *argv) {
+    mochi_array *a = mochi_array_new();
+    for (int i = 0; i < argc; i++)
+        mochi_array_push(a, (argv && !mochi_val_is_undef(argv[i])) ? argv[i] : mochi_undef());
+    return mochi_arr_box(a);
 }
 /* ---------- built-in object constructors ---------- */
 static mochi_val mochi_builtin_obj(const char *name) {
@@ -1363,6 +1126,7 @@ static mochi_val mochi_new_error(mochi_val msgv) {
     mochi_val o = mochi_builtin_obj("Error");
     CmcModule *m = (CmcModule *)o.p;
     mochi_module_set(m, "message", msgv);
+    mochi_module_set(m, "name", mochi_str("Error"));
     return o;
 }
 static mochi_val mochi_new_fn_instance(mochi_val fn, int argc, mochi_val *argv) {
@@ -1447,6 +1211,30 @@ static inline mochi_array *mochi_array_slice(mochi_array *a, int s, int e) {
     if (e > n) e = n;
     for (int i = s; i < e; i++) mochi_array_push(r, a->items[i]);
     return r;
+}
+/* Array.from(arrayLike, mapFn?): array (copied), string (chars), or an
+ * array-like object module with an `__items` array. `fn` is undefined
+ * (t==6) when no mapping callback is given. Returns a NEW array. */
+static inline mochi_array *mochi_from_arraylike(mochi_val v, mochi_val fn) {
+    mochi_array *out = mochi_array_new();
+    int use_fn = (fn.t != 6);
+    if (v.t == 1 && v.s) {
+        size_t n = strlen(v.s);
+        for (size_t i = 0; i < n; i++) {
+            char ch[2] = { v.s[i], 0 };
+            mochi_val el = mochi_str(mochi_map_strdup(ch));   /* ASCII; multibyte chars split — see docs */
+            if (use_fn) el = mochi_invoke(fn, mochi_undef(), 2, (mochi_val[]){ el, mochi_num((double)i) });
+            mochi_array_push(out, el);
+        }
+        return out;
+    }
+    mochi_array *src = mochi_arr_or_empty(v);   /* non-array/undefined -> empty source */
+    for (int i = 0; i < src->len; i++) {
+        mochi_val el = src->items[i];
+        if (use_fn) el = mochi_invoke(fn, mochi_undef(), 2, (mochi_val[]){ el, mochi_num((double)i) });
+        mochi_array_push(out, el);
+    }
+    return out;
 }
 static inline mochi_array *mochi_array_from_argv(mochi_val *argv, int start, int argc) {
     mochi_array *r = mochi_array_new();
@@ -1744,15 +1532,21 @@ static const char *mochi_json_stringify(CmcModule *m) {
     snprintf(buf + off, 4096 - off, "}");
     return buf;
 }
-/* The log form of a raw array pointer: identical semantics to
- * mochi_val_inspect on a boxed array — nested containers must recurse
- * (node prints `[ [ 1, 2 ], [ 3 ] ]`, the old per-type switch printed `...`
- * for any non-scalar element) and an empty array is `[]`, not `[  ]`.
- * Delegating to mochi_val_inspect also means one renderer and the same
- * rotating-buffer ownership, so several sibling prints can coexist. */
 static inline const char *mochi_array_inspect(mochi_array *a) {
-    mochi_val v; v.t = 4; v.n = 0; v.s = NULL; v.p = a;
-    return mochi_val_inspect(v);
+    static char b[4][4096]; static int bi = 0; bi = (bi + 1) & 3;
+    char *p = b[bi]; int off = 0;
+    off += snprintf(p + off, 4096 - off, "[ ");
+    for (int i = 0; i < a->len; i++) {
+        mochi_val v = a->items[i];
+        if (i) off += snprintf(p + off, 4096 - off, ", ");
+        if (v.t == 1) off += snprintf(p + off, 4096 - off, "'%s'", v.s);
+        else if (v.t == 0) off += snprintf(p + off, 4096 - off, "%s", mochi_fmt_num_js(v.n));
+        else if (v.t == 2) off += snprintf(p + off, 4096 - off, "%s", v.n ? "true" : "false");
+        else if (v.t == 3) off += snprintf(p + off, 4096 - off, "null");
+        else off += snprintf(p + off, 4096 - off, "...");
+    }
+    off += snprintf(p + off, 4096 - off, " ]");
+    return p;
 }
 
 /* ---------- string helpers (only when the program uses them) ---------- */
@@ -2166,96 +1960,39 @@ static mochi_val mochi_str_m_to_string(int argc, mochi_val *argv, void *env) {
     (void)argv; return mochi_str((const char *)env);
 }
 /* the receiver string is strdup'd per call so the env can never dangle */
- /* name -> shim, or NULL. Pure lookup: no side effects, so a property READ
-  * (`typeof s.trim`) never prints a TypeError the way a wrong CALL would. */
- static mochi_fn_ptr mochi_str_method_fn(const char *name) {
-     if (!strcmp(name, "toUpperCase") || !strcmp(name, "toLocaleUpperCase")) return mochi_str_m_to_upper;
-     if (!strcmp(name, "toLowerCase") || !strcmp(name, "toLocaleLowerCase")) return mochi_str_m_to_lower;
-     if (!strcmp(name, "charAt")) return mochi_str_m_char_at;
-     if (!strcmp(name, "charCodeAt")) return mochi_str_m_char_code_at;
-     if (!strcmp(name, "indexOf")) return mochi_str_m_index_of;
-     if (!strcmp(name, "lastIndexOf")) return mochi_str_m_last_index_of;
-     if (!strcmp(name, "includes")) return mochi_str_m_includes;
-     if (!strcmp(name, "startsWith")) return mochi_str_m_starts_with;
-     if (!strcmp(name, "endsWith")) return mochi_str_m_ends_with;
-     if (!strcmp(name, "substring")) return mochi_str_m_substring;
-     if (!strcmp(name, "substr")) return mochi_str_m_substr;
-     if (!strcmp(name, "slice")) return mochi_str_m_slice;
-     if (!strcmp(name, "at")) return mochi_str_m_at;
-     if (!strcmp(name, "concat")) return mochi_str_m_concat;
-     if (!strcmp(name, "replaceAll")) return mochi_str_m_replace_all;
-     if (!strcmp(name, "replace")) return mochi_str_m_replace;
-     if (!strcmp(name, "padStart")) return mochi_str_m_pad_start;
-     if (!strcmp(name, "padEnd")) return mochi_str_m_pad_end;
-     if (!strcmp(name, "repeat")) return mochi_str_m_repeat;
-     if (!strcmp(name, "trim")) return mochi_str_m_trim;
-     if (!strcmp(name, "trimStart")) return mochi_str_m_trim_start;
-     if (!strcmp(name, "trimEnd")) return mochi_str_m_trim_end;
-     if (!strcmp(name, "split")) return mochi_str_m_split;
-     if (!strcmp(name, "toString") || !strcmp(name, "valueOf")) return mochi_str_m_to_string;
-     return NULL;
- }
- static mochi_val mochi_str_method(const char *s, const char *name) {
-     const char *self = mochi_map_strdup(s ? s : "");
-     mochi_fn_ptr fn = mochi_str_method_fn(name);
-     if (!fn) {
-         fprintf(stderr, "TypeError: %s is not a function\n", name);
-         return mochi_undef();
-     }
-     return mochi_fn_box_n(fn, (void *)self, name);
- }
- /* ---------- method values: reading `a.map` / `s.trim` as a VALUE ----------
-  * In JS a property read yields either a function (typeof "function") or
-  * undefined. The typed fall-through in the compiler's member reader used to
-  * emit a bogus `a.nope` whose static type made `typeof a.nope` answer
-  * "number" and `a.nope === undefined` answer false. mochi_method_value is the
-  * single lowering for both: a boxed method for every name the runtime can
-  * dispatch, silent undefined otherwise. The box re-enters mochi_dyn_call at
-  * call time, so a captured method runs the same code as the direct call. */
- typedef struct { const char *name; } CmcMethEnv;
- static mochi_val cmc_meth_shim(int argc, mochi_val *argv, void *env) {
-     CmcMethEnv *e = (CmcMethEnv *)env;
-     /* An unbound prototype method: the receiver is the call-time `this`
-      * (pushed by mochi_invoke for `.call`/`.apply`/direct member call), never
-      * the array the method was extracted from. A detached call (`var m =
-      * a.map; m(cb)`) has `this` undefined — throw like node, instead of
-      * silently operating on the captured array. */
-     mochi_val self = mochi_this();
-     if (!mochi_val_is_array(self) && !mochi_val_is_str(self)) {
-         /* throw, not exit: mochi_throw unwinds via setjmp/longjmp to the
-          * innermost live try frame, so `try { m(cb) } catch(e) {}` catches
-          * this exactly like node does. */
-         char msg[128];
-         snprintf(msg, sizeof msg, "TypeError: %s called on null or undefined", e->name);
-         mochi_throw(msg);
-     }
-     return mochi_dyn_call(self, e->name, argc, argv);
- }
- static int cmc_is_arr_method(const char *k) {
-     static const char *names[] = {
-         "push","pop","shift","unshift","splice","sort","fill","flat","flatMap",
-         "reverse","map","filter","reduce","reduceRight","forEach","some","every",
-         "find","findIndex","findLast","findLastIndex","join","concat","slice","at",
-         "indexOf","lastIndexOf","includes","keys","values","entries","toSorted",
-         "toString","toLocaleString","with","toReversed","toSpliced",NULL};
-     for (int i = 0; names[i]; i++) if (!strcmp(k, names[i])) return 1;
-     return 0;
- }
- static mochi_val mochi_method_value(mochi_val v, const char *k) {
-     if (!k) return mochi_undef();
-     if (mochi_val_is_array(v)) {
-         if (!cmc_is_arr_method(k)) return mochi_undef();   /* a.nope -> undefined */
-         CmcMethEnv *e = (CmcMethEnv *)CMC_ALLOC(sizeof *e);
-         e->name = mochi_map_strdup(k);
-         return mochi_fn_box_n(cmc_meth_shim, e, k);
-     }
-     if (mochi_val_is_str(v)) {
-         mochi_fn_ptr fn = mochi_str_method_fn(k);
-         if (!fn) return mochi_undef();                     /* "s".nope -> undefined */
-         return mochi_fn_box_n(fn, (void *)mochi_map_strdup(v.s ? v.s : ""), k);
-     }
-     return mochi_undef();
- }
+static mochi_val mochi_str_method(const char *s, const char *name) {
+    const char *self = mochi_map_strdup(s ? s : "");
+    mochi_fn_ptr fn = NULL;
+    if (!strcmp(name, "toUpperCase") || !strcmp(name, "toLocaleUpperCase")) fn = mochi_str_m_to_upper;
+    else if (!strcmp(name, "toLowerCase") || !strcmp(name, "toLocaleLowerCase")) fn = mochi_str_m_to_lower;
+    else if (!strcmp(name, "charAt")) fn = mochi_str_m_char_at;
+    else if (!strcmp(name, "charCodeAt")) fn = mochi_str_m_char_code_at;
+    else if (!strcmp(name, "indexOf")) fn = mochi_str_m_index_of;
+    else if (!strcmp(name, "lastIndexOf")) fn = mochi_str_m_last_index_of;
+    else if (!strcmp(name, "includes")) fn = mochi_str_m_includes;
+    else if (!strcmp(name, "startsWith")) fn = mochi_str_m_starts_with;
+    else if (!strcmp(name, "endsWith")) fn = mochi_str_m_ends_with;
+    else if (!strcmp(name, "substring")) fn = mochi_str_m_substring;
+    else if (!strcmp(name, "substr")) fn = mochi_str_m_substr;
+    else if (!strcmp(name, "slice")) fn = mochi_str_m_slice;
+    else if (!strcmp(name, "at")) fn = mochi_str_m_at;
+    else if (!strcmp(name, "concat")) fn = mochi_str_m_concat;
+    else if (!strcmp(name, "replaceAll")) fn = mochi_str_m_replace_all;
+    else if (!strcmp(name, "replace")) fn = mochi_str_m_replace;
+    else if (!strcmp(name, "padStart")) fn = mochi_str_m_pad_start;
+    else if (!strcmp(name, "padEnd")) fn = mochi_str_m_pad_end;
+    else if (!strcmp(name, "repeat")) fn = mochi_str_m_repeat;
+    else if (!strcmp(name, "trim")) fn = mochi_str_m_trim;
+    else if (!strcmp(name, "trimStart")) fn = mochi_str_m_trim_start;
+    else if (!strcmp(name, "trimEnd")) fn = mochi_str_m_trim_end;
+    else if (!strcmp(name, "split")) fn = mochi_str_m_split;
+    else if (!strcmp(name, "toString") || !strcmp(name, "valueOf")) fn = mochi_str_m_to_string;
+    if (!fn) {
+        fprintf(stderr, "TypeError: %s is not a function\n", name);
+        return mochi_undef();
+    }
+    return mochi_fn_box_n(fn, (void *)self, name);
+}
 /* ---------- small backtracking regex engine (ES subset) ----------
  * Supports literals, ., \d \w \s, groups and + * ? quantifiers. */
 #define CMC_RE_MAX_GROUPS 10
@@ -2275,47 +2012,6 @@ static int cmc_re_group_index(const char *p, int pi) {
     for (int i = 0; i < pi; i++) if (p[i] == '(') g++;
     return g + 1;
 }
-static int cmc_re_class_match(char c, char k);
-/* a bracket expression spans [ ... ] with no nesting and no escaping except
- * backslash, so the matching close is the first unescaped ]. */
-static int cmc_re_find_bracket(const char *p, int pi, int len) {
-    for (int i = pi + 1; i < len; i++) {
-        if (p[i] == '\\' && i + 1 < len) { i++; continue; }
-        if (p[i] == ']') return i;
-    }
-    return -1;
-}
-
-/* Does character c satisfy the class written between the delimiters (start =
- * just past [, end = the ])? Supports negation ([^...]), ranges (a-z, A-Z,
- * 0-9), the same escapes the atom matcher supports (\d \w \s) and plain
- * literal members. */
-static int cmc_re_bracket_match(char c, const char *p, int start, int end) {
-    int neg = 0;
-    if (start < end && p[start] == '^') { neg = 1; start++; }
-    int in = 0;
-    for (int i = start; i < end; ) {
-        char a;
-        int j = i;
-        if (j < end && p[j] == '\\' && j + 1 < end) { j++; a = p[j++]; }
-        else { a = p[j++]; }
-        /* a..-b.. range */
-        if (j + 1 < end && p[j] == '-' && p[j + 1] != ']') {
-            char b;
-            int k = j + 1;
-            if (k < end && p[k] == '\\' && k + 1 < end) { k++; b = p[k++]; }
-            else { b = p[k++]; }
-            if ((unsigned char)c >= (unsigned char)a &&
-                (unsigned char)c <= (unsigned char)b) in = 1;
-            i = k;
-            continue;
-        }
-        if (c == a) in = 1;
-        else if (cmc_re_class_match(c, a) != 0) in = 1;
-        i = j;
-    }
-    return (neg ? !in : in) ? 1 : 0;
-}
 static int cmc_re_class_match(char c, char k) {
     if (k == 'd') return c >= '0' && c <= '9';
     if (k == 'w') return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
@@ -2327,12 +2023,6 @@ static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int
                              int si, CmcReCaps *caps, int ngroups, int *next) {
     (void)ngroups;
     *next = pi + 1;
-    if (p[pi] == '[') {
-        int close = cmc_re_find_bracket(p, pi, plen);
-        if (close < 0 || si >= slen) return -1;
-        *next = close + 1;
-        return cmc_re_bracket_match(s[si], p, pi + 1, close) ? si + 1 : -1;
-    }
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
         if (close < 0) return -1;
@@ -2342,6 +2032,32 @@ static int cmc_re_atom_match(const char *s, int slen, const char *p, int pi, int
         int e = cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
         if (e >= 0) { caps->end[g] = e; *next = close + 1; return e; }
         caps->start[g] = os; caps->end[g] = oe;
+        return -1;
+    }
+    if (p[pi] == '[') {
+        /* bracket class: ranges (a-z), lists (abc), negation ([^...]),
+         * escapes (\d \w \s) and a trailing literal '-' (x-) */
+        int close = pi + 1;
+        if (close < plen && p[close] == '^') close++;
+        while (close < plen && p[close] != ']') close += (p[close] == '\\' && close + 1 < plen) ? 2 : 1;
+        if (close >= plen) return -1;
+        if (si >= slen) return -1;
+        int neg = (p[pi + 1] == '^');
+        int c0 = (unsigned char)s[si];
+        int matched = 0;
+        for (int j = pi + 1 + neg; j < close; ) {
+            if (p[j] == '\\' && j + 1 < close) {
+                if (cmc_re_class_match(c0, p[j + 1])) { matched = 1; break; }
+                j += 2; continue;
+            }
+            if (j + 2 < close && p[j + 1] == '-' && p[j + 2] != ']') {
+                if (c0 >= (unsigned char)p[j] && c0 <= (unsigned char)p[j + 2]) { matched = 1; break; }
+                j += 3; continue;
+            }
+            if (c0 == (unsigned char)p[j]) { matched = 1; break; }
+            j++;
+        }
+        if (neg ? !matched : matched) { *next = close + 1; return si + 1; }
         return -1;
     }
     if (si >= slen) return -1;
@@ -2376,34 +2092,42 @@ static int cmc_re_seq_match(const char *s, int slen, const char *p, int pi, int 
     int plen = (int)strlen(p);
     if (pi >= plen) return si;
     if (p[pi] == ')') return si;
-    /* anchors: ^ matches only at the string start, $ only at the end */
-    if (p[pi] == '^') {
-        if (si != 0) return -1;
-        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
-    }
-    if (p[pi] == '$') {
-        if (si != slen) return -1;
-        return cmc_re_seq_match(s, slen, p, pi + 1, si, caps, ngroups);
-    }
-    /* a bracket expression consumes one character; it is a normal atom so the
-     * quantifier machinery below applies to it too ([a-z]+, [0-9]*, ...). */
+    /* `$` is a zero-width end anchor: only a position at the very end fits */
+    if (p[pi] == '$' && pi + 1 >= plen) return si == slen ? si : -1;
     int atom_end;
     if (p[pi] == '(') {
         int close = cmc_re_find_close(p, pi, plen);
         if (close < 0) return -1;
         atom_end = close + 1;
     } else if (p[pi] == '[') {
-        int close = cmc_re_find_bracket(p, pi, plen);
-        if (close < 0) return -1;
-        atom_end = close + 1;
+        /* a bracket class is one atom: skip to the closing ']' (an escaped
+         * \] inside and a leading ^ negation do not end the class) */
+        int j = pi + 1;
+        if (j < plen && p[j] == '^') j++;
+        while (j < plen && p[j] != ']') j += (p[j] == '\\' && j + 1 < plen) ? 2 : 1;
+        atom_end = (j < plen) ? j + 1 : pi + 1;
     } else if (p[pi] == '\\' && pi + 1 < plen) atom_end = pi + 2;
     else atom_end = pi + 1;
     char q = 0;
+    int qmin = -1, qmax = -1;
     if (atom_end < plen && (p[atom_end] == '+' || p[atom_end] == '*' || p[atom_end] == '?'))
         q = p[atom_end++];
+    else if (atom_end < plen && p[atom_end] == '{') {
+        /* {n} or {n,m} or {n,} */
+        int j = atom_end + 1, n = 0;
+        while (j < plen && p[j] >= '0' && p[j] <= '9') n = n * 10 + (p[j++] - '0');
+        if (j < plen && p[j] == '}') { qmin = qmax = n; atom_end = j + 1; }
+        else if (j < plen && p[j] == ',') {
+            j++;
+            int m = -1;
+            while (j < plen && p[j] >= '0' && p[j] <= '9') m = (m < 0 ? 0 : m * 10) + (p[j++] - '0');
+            if (j < plen && p[j] == '}') { qmin = n; qmax = m; atom_end = j + 1; }
+        }
+    }
     int need = q == '+' ? 1 : 0;
     int left = q == '?' ? 1 : slen - si;
-    if (!q) { need = 1; left = 1; }
+    if (qmin >= 0) { need = qmin; left = (qmax >= 0 && qmax < slen - si) ? qmax : (qmax < 0 ? slen - si : slen - si); }
+    if (!q && qmin < 0) { need = 1; left = 1; }
     if (left > slen - si) left = slen - si;
     if (left < need) return -1;
     return cmc_re_reps(s, slen, p, pi, plen, si, caps, ngroups, atom_end, left, need);
@@ -2414,12 +2138,56 @@ static int cmc_re_first(const char *s, const char *pat, int from, int *ms, int *
     *ngroups = 0;
     for (int i = 0; i < plen; i++) if (pat[i] == '(') (*ngroups)++;
     if (*ngroups > CMC_RE_MAX_GROUPS) *ngroups = CMC_RE_MAX_GROUPS;
+    /* `^` anchors the match to the start of the subject: only position 0 can
+     * satisfy it. Without the m flag (not modelled here) there is no other
+     * position, so an anchored pattern gets exactly one attempt. */
+    if (plen > 0 && pat[0] == '^') {
+        for (int g = 0; g < CMC_RE_MAX_GROUPS; g++) { caps->start[g] = -1; caps->end[g] = -1; }
+        if (from > 0) return 0;
+        int en = cmc_re_seq_match(s, slen, pat, 1, 0, caps, *ngroups);
+        if (en >= 0) { *ms = 0; *me = en; return 1; }
+        return 0;
+    }
     for (int st = from; st <= slen; st++) {
         for (int g = 0; g < CMC_RE_MAX_GROUPS; g++) { caps->start[g] = -1; caps->end[g] = -1; }
         int en = cmc_re_seq_match(s, slen, pat, 0, st, caps, *ngroups);
         if (en >= 0) { *ms = st; *me = en; return 1; }
     }
     return 0;
+}
+static mochi_val mochi_regex_box(const char *pat, const char *flags) {
+    CmcModule *m = mochi_module_new();
+    mochi_module_set(m, "__name", mochi_str("RegExp"));
+    mochi_module_set(m, "__pattern", mochi_str(pat));
+    mochi_module_set(m, "__global", mochi_bool(flags && strchr(flags, 'g') != NULL));
+    return mochi_obj_box(m);
+}
+static const char *mochi_regex_pattern(mochi_val re) {
+    if (mochi_is_module(re)) {
+        mochi_val p = mochi_module_get((CmcModule *)re.p, "__pattern");
+        if (p.t == 1) return p.s;
+    }
+    return "";
+}
+static int mochi_regex_test(mochi_val re, const char *s) {
+    int ms, me, ng; CmcReCaps caps;
+    return cmc_re_first(s, mochi_regex_pattern(re), 0, &ms, &me, &caps, &ng);
+}
+static mochi_array *mochi_regex_split(mochi_val re, const char *s) {
+    mochi_array *a = mochi_array_new();
+    const char *pat = mochi_regex_pattern(re);
+    int slen = (int)strlen(s);
+    int pos = 0;
+    while (pos <= slen) {
+        int ms, me, ng; CmcReCaps caps;
+        if (!cmc_re_first(s, pat, pos, &ms, &me, &caps, &ng)) {
+            mochi_array_push(a, mochi_str(s + pos));
+            break;
+        }
+        mochi_array_push(a, mochi_str(mochi_substr(s, pos, ms - pos)));
+        if (me == ms) pos = ms + 1; else pos = me;
+    }
+    return a;
 }
 static mochi_array *mochi_regex_match(const char *s, const char *pat) {
     mochi_array *a = mochi_array_new();
@@ -2468,32 +2236,6 @@ static const char *mochi_regex_replace(const char *s, const char *pat, const cha
     }
     out[o] = 0;
     return out;
-}
-
-/* RegExp literal support: /pattern/flags boxes into a tiny object, like the
- * other builtin constructors (Map/Set/Error) that produce a boxed runtime
- * value. The emitter types it CT_MOCHI_VAL (so a variable can hold it), wraps
- * the object pointer with mochi_obj_box, and dispatches .test/.match/.replace
- * off the EStr's "RegExp" struct_name at compile time. The matching backend
- * is the same cmc_re_* engine the string .match/.replace paths already use. */
-typedef struct { const char *pattern; const char *flags; } CmcRegexObj;
-
-static mochi_val mochi_regex_box(const char *pattern, const char *flags) {
-    CmcRegexObj *r = (CmcRegexObj *)CMC_ALLOC(sizeof *r);
-    if (!r) return mochi_undef();
-    r->pattern = mochi_map_strdup(pattern ? pattern : "");
-    r->flags   = mochi_map_strdup(flags ? flags : "");
-    return mochi_obj_box(r);
-}
-static const char *mochi_regex_pattern(mochi_val v) {
-    if (v.t != 5 || !v.p) return "";
-    return ((const CmcRegexObj *)v.p)->pattern;
-}
-static int mochi_regex_test(mochi_val v, const char *s) {
-    if (v.t != 5 || !v.p) return 0;
-    const char *pat = ((const CmcRegexObj *)v.p)->pattern;
-    int ms, me, ng; CmcReCaps caps;
-    return cmc_re_first(s, pat, 0, &ms, &me, &caps, &ng);
 }
 
 #endif /* CMOCHICODE_RT_H */

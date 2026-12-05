@@ -171,10 +171,13 @@ CmcType class_ret_type(CmcNode *n, const char *sn) {
 /* lift one class method: static RET name(struct SN *this_, <params>) */
 
 const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,
-                                     const char *sn, int has_ctor) {
-    char fnbuf[64];
-    snprintf(fnbuf, sizeof fnbuf, "__cmc_%s_%d", cls->fname, em->fnid++);
-    const char *fnname = cmc_arena_strndup(em->ctx->arena, fnbuf, strlen(fnbuf));
+                                     const char *sn, int has_ctor, const char *pre_name) {
+    const char *fnname = pre_name;
+    if (!fnname) {
+        char fnbuf[64];
+        snprintf(fnbuf, sizeof fnbuf, "__cmc_%s_%d", cls->fname, em->fnid++);
+        fnname = cmc_arena_strndup(em->ctx->arena, fnbuf, strlen(fnbuf));
+    }
     CmcNode *fn = pr->value;
     int np = fn ? (fn->nparams ? fn->nparams : 0) : 0;
     const char *thisname = "this_";
@@ -297,6 +300,33 @@ void emit_class(Emit *em, CmcNode *n) {
             base_shape = em->cl_struct[i]; break;
         }
     if (base_shape) cmc_shape_inherit(sn, base_shape);
+    /* 3a. pre-plan the methods: reserve a name per method and register it in
+     * the method table BEFORE any body is emitted, so a call from one sibling
+     * body to a sibling declared LATER in the class resolves regardless of
+     * emission order. The emission pass below reuses the reserved names. */
+    const char **pre = (const char **)calloc(n->nprops ? n->nprops : 1, sizeof(char *));
+    for (int i = 0; i < n->nprops; i++) {
+        char fnbuf[64];
+        snprintf(fnbuf, sizeof fnbuf, "__cmc_%s_%d", n->fname ? n->fname : "C", em->fnid++);
+        pre[i] = cmc_arena_strndup(em->ctx->arena, fnbuf, strlen(fnbuf));
+        if (n->props[i].is_static) continue;
+        const char *key = n->props[i].key; if (!key) continue;
+        if (em->m_n >= 64) continue;
+        CmcNode *fn = n->props[i].value;
+        CmcType rty = class_ret_type(fn ? fn->body : NULL, sn);
+        if (rty == CT_UNKNOWN || rty == CT_VOID) rty = CT_INT;
+        if (strcmp(key, "constructor") == 0) rty = CT_VOID;
+        em->m_shape[em->m_n] = sn;
+        em->m_field[em->m_n] = key;
+        em->m_fn[em->m_n] = pre[i];
+        em->m_node[em->m_n] = fn;
+        em->m_guarded[em->m_n] = 0;
+        em->m_nparams[em->m_n] = fn ? fn->nparams : 0;
+        em->m_ret[em->m_n] = rty;
+        em->m_is_getter[em->m_n] = n->props[i].is_getter;
+        em->m_is_setter[em->m_n] = n->props[i].is_setter;
+        em->m_n++;
+    }
     /* 3. lift each method; the constructor may have an empty body */
     const char *ctor = NULL;
     for (int i = 0; i < n->nprops; i++) {
@@ -308,23 +338,11 @@ void emit_class(Emit *em, CmcNode *n) {
             blk->kind = N_BLOCK;
             fn->body = blk;
         }
-        const char *fnname = emit_class_method(em, n, &n->props[i], sn, hc);
+        const char *fnname = emit_class_method(em, n, &n->props[i], sn, hc, pre[i]);
         if (hc) ctor = fnname;
         CmcType rty = class_ret_type(fn ? fn->body : NULL, sn);
         if (rty == CT_UNKNOWN || rty == CT_VOID) rty = CT_INT;
         if (hc) rty = CT_VOID;
-        if (!n->props[i].is_static && em->m_n < 64) {
-            em->m_shape[em->m_n] = sn;
-            em->m_field[em->m_n] = n->props[i].key;
-            em->m_fn[em->m_n] = fnname;
-            em->m_node[em->m_n] = fn;
-            em->m_guarded[em->m_n] = 0;
-            em->m_nparams[em->m_n] = fn ? fn->nparams : 0;
-            em->m_ret[em->m_n] = rty;
-            em->m_is_getter[em->m_n] = n->props[i].is_getter;
-            em->m_is_setter[em->m_n] = n->props[i].is_setter;
-            em->m_n++;
-        }
         if (n->props[i].is_static && em->s_n < 32) {
             em->s_cls[em->s_n] = n->fname;
             em->s_field[em->s_n] = n->props[i].key;
@@ -359,42 +377,9 @@ void emit_class(Emit *em, CmcNode *n) {
                     CmcSym *cls = cmc_env_decl(&em->env, n->fname, CT_OBJ, SYM_FUNC);
                     cls->struct_name = sn;
                 }
-                /* class-as-value: `typeof A` / `A.name` / calling A(...) boxes the class
-                 * as a function, so that function must exist and must construct. */
-                if (ctor && ctor_shape && n->fname) {
-                    int ci = -1;
-                    for (int i = 0; i < em->cl_n; i++)
-                        if (em->cl_ctor[i] == ctor) { ci = i; break; }
-                    int cn = (ci >= 0 && em->cl_ctor_np[ci] > 8) ? 8 :
-                             (ci >= 0 ? em->cl_ctor_np[ci] : 0);
-                    Buf sb; b_init(&sb);
-                    b_putf(&sb, "static mochi_val __shim_%s(int argc, mochi_val *argv, void *env) {\n", n->fname);
-                    b_put(&sb, "    (void)env;\n");
-                    b_putf(&sb, "    struct %s *o = (struct %s *)CMC_ALLOC(sizeof(struct %s));\n",
-                           ctor_shape, ctor_shape, ctor_shape);
-                    b_putf(&sb, "    %s((struct %s *)o", ctor, ctor_shape);
-                    for (int i = 0; i < cn; i++) {
-                        CmcType pt = (ci >= 0) ? em->cl_ctor_pt[ci][i] : CT_DOUBLE;
-                        b_put(&sb, ", ");
-                        if (pt == CT_STR)
-                            b_putf(&sb, "(argc > %d ? mochi_str_or_empty(argv[%d]) : \"\")", i, i);
-                        else if (pt == CT_OBJ)
-                            b_putf(&sb, "(argc > %d && argv[%d].p ? (struct %s *)argv[%d].p : NULL)", i, i, sn, i);
-                        else if (pt == CT_BOOL)
-                            b_putf(&sb, "(argc > %d ? mochi_val_bool(argv[%d]) : 0)", i, i);
-                        else if (pt == CT_MOCHI_VAL)
-                            b_putf(&sb, "(argc > %d ? argv[%d] : mochi_undef())", i, i);
-                        else
-                            b_putf(&sb, "(argc > %d ? mochi_val_num(argv[%d]) : 0)", i, i);
-                    }
-                    b_put(&sb, ");\n");
-                    b_put(&sb, "    return mochi_obj_box(o);\n");
-                    b_put(&sb, "}\n");
-                    b_put(&em->fn_extra, sb.s);
-                    free(sb.s);
-                }
             }
         }
+    free(pre);
     free(fnames);
     free(fvals);
     em->cur_class = save_class;
@@ -402,23 +387,30 @@ void emit_class(Emit *em, CmcNode *n) {
 
 EStr emit_new(Emit *em, CmcNode *n) {
     const char *nm = (n->obj && n->obj->kind == N_IDENT) ? n->obj->name : "";
-    static const char *builtins[][2] = {
-        {"Map","map"},{"Set","set"},{"ArrayBuffer","arraybuffer"},
-        {"Uint8Array","uint8"},{"Proxy","proxy"},{"Error","error"},
-        {"Function","function"},{NULL,NULL}
-    };
-    for (int b = 0; builtins[b][0]; b++) {
-        if (strcmp(nm, builtins[b][0]) != 0) continue;
-        Buf call; b_init(&call);
-        b_putf(&call, "mochi_new_%s(", builtins[b][1]);
-        for (int k = 0; k < n->nargs; k++) {
-            if (k) b_put(&call, ", ");
-            EStr a = emit_expr(em, n->args[k]);
-            co_box(&call, a);
+    static const struct { const char *js, *fn; int nreq; } builtins[] = {
+            {"Map","map",0},{"Set","set",1},{"ArrayBuffer","arraybuffer",1},
+            {"Uint8Array","uint8",1},{"Proxy","proxy",2},{"Error","error",1},
+            {"Function","function",1},{NULL,NULL,0}
+        };
+        for (int b = 0; builtins[b].js; b++) {
+            if (strcmp(nm, builtins[b].js) != 0) continue;
+            Buf call; b_init(&call);
+            b_putf(&call, "mochi_new_%s(", builtins[b].fn);
+            int k = 0;
+            for (; k < n->nargs; k++) {
+                if (k) b_put(&call, ", ");
+                EStr a = emit_expr(em, n->args[k]);
+                co_box(&call, a);
+            }
+            /* the runtime helper expects its declared arity; pad missing args
+             * (e.g. `new Set()`) with mochi_undef() instead of a C arity error */
+            for (; k < builtins[b].nreq; k++) {
+                if (k) b_put(&call, ", ");
+                b_put(&call, "mochi_undef()");
+            }
+            b_put(&call, ")");
+            return estr(call.s, CT_MOCHI_VAL, 0, 0, NULL);
         }
-        b_put(&call, ")");
-        return estr(call.s, CT_MOCHI_VAL, 0, 0, NULL);
-    }
     int is_class = 0;
     for (int i = 0; i < em->cl_n; i++)
         if (!strcmp(em->cl_name[i], nm)) is_class = 1;
