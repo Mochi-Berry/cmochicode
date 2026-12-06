@@ -18,3 +18,18 @@ console.log("cls-digits", /^[0-9]+$/.test("90210"));
 var mixed = /^[a-f0-9x-]+$/;
 console.log("cls-mixed-hex", mixed.test("dead-beef-42"));
 console.log("cls-mixed-bad", mixed.test("deadgolf"));
+/* alternation inside a group (the one top-level | is not supported) */
+console.log("alt-basic", /(a|b)+/.test("abba"));
+console.log("alt-nomatch", /(a|b)+/.test("xyz"));
+console.log("alt-word", /^(cat|dog)s?$/.test("cats"));
+
+/* alternation backtracks into the next branch when the continuation fails */
+console.log("alt-first-only", /(ab|a)b/.test("ab"));      /* true: ab|a then b */
+console.log("alt-second", /(a|ab)c/.test("abc"));          /* true: a|ab then c */
+console.log("alt-cc", /((ab|a)c)+/.test("acabc"));         /* true: nested */
+console.log("alt-tail", /a(b|cd)+$/.test("acdbcd"));       /* true: quant+alt */
+var caps = "y2z".match(/(x|y)(1|2)/);
+console.log("alt-caps", caps[0], caps[1], caps[2]);          /* y2 y 2 */
+console.log("alt-greedy", "xabbay".match(/(a|b)+/)[0]);    /* abba */
+console.log("alt-rep", /(a|b)+c/.test("abbc"));            /* true */
+console.log("alt-quant-x", /^(a+)x$/.test("aaax"));        /* true: reps still greedy */
