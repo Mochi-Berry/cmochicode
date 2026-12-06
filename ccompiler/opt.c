@@ -51,12 +51,9 @@ static int is_cc(CmcNode *n, Cc *out) {
     switch (n->kind) {
     case N_NUM:    out->kind = N_NUM;    out->num = n->num; return 1;
     case N_BIGINT: out->kind = N_BIGINT; out->bigint = n->bigint; return 1;
-    case N_STR:    if (n->is_regex) return 0;   /* a /pattern/flags literal is a
-                          boxed RegExp, NOT a string constant: folding it would
-                          turn the receiver of .test/.match/.replace into a string
-                          (opt_propagate rebuilds it with is_regex dropped). */
-                       out->kind = N_STR;    out->str = n->str;
-                       out->str_len = n->str_len; return 1;
+    case N_STR:    if (n->is_regex) return 0;   /* a regex is a boxed value, not a string */
+                   out->kind = N_STR;    out->str = n->str;
+                   out->str_len = n->str_len; return 1;
     case N_BOOL:   out->kind = N_BOOL;   out->boolval = n->boolval; return 1;
     case N_NULL:   out->kind = N_NULL;   return 1;
     case N_UNDEF:  out->kind = N_UNDEF;  return 1;
@@ -387,17 +384,12 @@ static int stmt_kills_lits(CmcNode *s) {
     case N_IF: case N_WHILE: case N_DOWHILE: case N_FOR: case N_FOROF:
     case N_FORIN: case N_SWITCH: case N_TRY:
     case N_DESTRUCT_OBJ: case N_DESTRUCT_ARR:
+    case N_LABELED:
         return 1;
     case N_EXPRSTMT: return contains_call(s->lhs);
-        /* `outer: for (...)` / `label: { ... }` is a WRAPPER: its side effect (the
-         * loop, the block) lives in s->stmt, so matching on the wrapper alone reads
-         * as "harmless" and a `var n = 0` before a labelled loop would survive into
-         * the statement AFTER the loop — printing a literal 0 for a variable the
-         * loop increments. Recurse so any labelled control flow kills the track. */
-        case N_LABELED: return stmt_kills_lits(s->stmt);
-        default: return 0;
-        }
+    default: return 0;
     }
+}
 
 /* Substitute known literals into reads. An assignment's left-hand side is a
  * store, so it is never rewritten; `x++` reads AND writes x, so it is left
@@ -507,7 +499,14 @@ static void prop_block(CmcNode **stmts, int n) {
                 s->lhs->lhs->kind == N_IDENT) {
                 CmcNode *a = s->lhs;
                 a->rhs = opt_expr(opt_propagate(a->rhs, lits, nl));
-                set_lit(&lits, &nl, &ncap, a->lhs->name, a->rhs);
+                /* Only a plain `x = v` makes v the new known value of x. A
+                 * compound `x += v` computes from x's CURRENT value, so the
+                 * result is unknown here: recording rhs would rewrite every
+                 * later read of x to the addend (`z += 1` -> reads as 1). */
+                if (a->op == TK_EQ)
+                    set_lit(&lits, &nl, &ncap, a->lhs->name, a->rhs);
+                else
+                    remove_lit(lits, &nl, a->lhs->name);
                 if (contains_call(a->rhs)) nl = 0;   /* the call may clobber all */
                 break;
             }

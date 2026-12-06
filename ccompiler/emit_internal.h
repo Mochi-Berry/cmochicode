@@ -27,6 +27,7 @@ typedef struct {
     int       tmp, fnid;
     CmcNode  *cur_fn;
     CmcNode  *cur_class;
+    int       dry;      /* this is a discovery pass: no code survives */
     int       top_level;   /* emitting top-level statements into main() */
     const char *u_names[128];
     CmcType     u_types[128];
@@ -63,7 +64,9 @@ typedef struct {
     CmcType    m_ret[64];
     int        m_is_getter[64];
     int        m_is_setter[64];
+    int        m_is_method[64];  /* guarded entry is a shorthand `m(){}`: bind dynamic `this` */
     int         m_n;
+    const char *method_sn;       /* receiver struct name while emitting a shorthand method */
     const char *s_cls[32]; const char *s_field[32]; const char *s_fn[32];
     int        s_nparams[32];
     CmcType    s_ret[32];
@@ -157,7 +160,7 @@ CmcType class_lit_type(CmcNode *n, const char *sn);
 void class_scan(CmcNode *n, const char ***names, CmcNode ***vals, int *nn, int *cap);
 CmcType class_param_type(CmcNode *n, const char *sn, const char *pname);
 CmcType class_ret_type(CmcNode *n, const char *sn);
-const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,                                     const char *sn, int has_ctor);
+const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,                                     const char *sn, int has_ctor, const char *prename);
 void emit_class(Emit *em, CmcNode *n);
 EStr emit_new(Emit *em, CmcNode *n);
 EStr emit_call(Emit *em, CmcNode *n);
@@ -169,6 +172,9 @@ void uninit_collect(Emit *em, CmcNode *s);
 void uninit_resolve(Emit *em, CmcNode *s);
 void uninit_prepass(Emit *em, CmcNode *block);
 void emit_var_decl(Emit *em, CmcNode *n);
+/* bind a destructure pattern from an already-emitted source expression
+ * (used for var decls AND for function params with pattern destructuring) */
+void emit_destruct_from(Emit *em, CmcNode *pat, EStr src);
 void vol_pass(Emit *em, CmcNode *block);
 void emit_if(Emit *em, CmcNode *n);
 void emit_block(Emit *em, CmcNode *n);
