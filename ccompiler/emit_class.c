@@ -254,6 +254,11 @@ const char *emit_class_method(Emit *em, CmcNode *cls, CmcProp *pr,
     return fnname;
 }
 
+static int class_strctx_lookup(const char **sc, int snn, const char *f) {
+    for (int i = 0; i < snn; i++) if (strcmp(sc[i], f) == 0) return 1;
+    return 0;
+}
+
 void emit_class(Emit *em, CmcNode *n) {
     CmcNode *save_class = em->cur_class;
     em->cur_class = n;
@@ -263,10 +268,6 @@ void emit_class(Emit *em, CmcNode *n) {
     /* 1b. fields used in a string context are const char * no matter the init */
     const char **sc = NULL; int snn = 0, scap = 0;
     for (int i = 0; i < n->nprops; i++) class_strctx(n->props[i].value, &sc, &snn, &scap);
-    int strctx(const char *f) {
-        for (int i = 0; i < snn; i++) if (strcmp(sc[i], f) == 0) return 1;
-        return 0;
-    }
     if (getenv("CMC_DEBUG_CLASS"))
         for (int i = 0; i < nn; i++)
             fprintf(stderr, "[class-fields] %s: %s value_kind=%d\n", n->fname ? n->fname : "?",
@@ -279,7 +280,7 @@ void emit_class(Emit *em, CmcNode *n) {
     fake->props = (CmcProp *)cmc_arena_alloc(em->ctx->arena, sizeof(CmcProp) * (nn ? nn : 1));
     for (int i = 0; i < nn; i++) {
         CmcNode *v = fvals[i];
-        if (strctx(fnames[i]) && v && !(v->kind == N_STR || v->kind == N_TEMPLATE)) {
+        if (class_strctx_lookup(sc, snn, fnames[i]) && v && !(v->kind == N_STR || v->kind == N_TEMPLATE)) {
             /* used in a string concat but init isn't a literal -> force const char * */
             CmcNode *sv = (CmcNode *)cmc_arena_alloc(em->ctx->arena, sizeof(CmcNode));
             memset(sv, 0, sizeof(*sv));
